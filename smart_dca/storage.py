@@ -46,7 +46,10 @@ class SmartDCAStore:
         gist_filename: str = GITHUB_GIST_FILENAME,
     ) -> None:
         self.db_path = db_path
-        self.supabase_url = (SUPABASE_URL if supabase_url is None else supabase_url).strip().rstrip("/")
+        raw_sb_url = (SUPABASE_URL if supabase_url is None else supabase_url).strip().rstrip("/")
+        if raw_sb_url.endswith("/rest/v1"):
+            raw_sb_url = raw_sb_url[:-8].rstrip("/")
+        self.supabase_url = raw_sb_url
         self.supabase_key = (SUPABASE_KEY if supabase_key is None else supabase_key).strip()
         self.github_token = GITHUB_TOKEN if github_token is None else github_token.strip()
         self.gist_id = GITHUB_GIST_ID if gist_id is None else gist_id.strip()
@@ -85,9 +88,11 @@ class SmartDCAStore:
     def _supabase_headers(self, prefer: str | None = None) -> dict[str, str]:
         hdrs = {
             "apikey": self.supabase_key,
-            "Authorization": f"Bearer {self.supabase_key}",
             "Content-Type": "application/json",
         }
+        # New Supabase sb_secret_/sb_publishable_ keys must NOT be sent as JWT Bearer tokens
+        if self.supabase_key and not self.supabase_key.startswith(("sb_secret_", "sb_publishable_")):
+            hdrs["Authorization"] = f"Bearer {self.supabase_key}"
         if prefer:
             hdrs["Prefer"] = prefer
         return hdrs

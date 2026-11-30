@@ -15,15 +15,24 @@ jobs:
           SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
           SUPABASE_KEY: ${{ secrets.SUPABASE_SERVICE_ROLE_KEY }}
         run: |
+          SUPABASE_URL=$(printf '%s' "$SUPABASE_URL" | tr -d '[:space:]' | sed 's:/rest/v1/*$::; s:/*$::')
+          SUPABASE_KEY=$(printf '%s' "$SUPABASE_KEY" | tr -d '[:space:]')
           if [ -z "$SUPABASE_URL" ] || [ -z "$SUPABASE_KEY" ]; then
             echo "SUPABASE_URL or SUPABASE_SERVICE_ROLE_KEY secret is not set. Skipping."
             exit 0
           fi
-          HTTP_CODE=$(curl -sS -o /dev/null -w "%{http_code}" \
-            -H "apikey: $SUPABASE_KEY" \
-            -H "Authorization: Bearer $SUPABASE_KEY" \
+          AUTH_ARGS=(-H "apikey: $SUPABASE_KEY")
+          case "$SUPABASE_KEY" in
+            sb_secret_*|sb_publishable_*) ;;
+            *) AUTH_ARGS+=(-H "Authorization: Bearer $SUPABASE_KEY") ;;
+          esac
+          HTTP_CODE=$(curl -sS -o /tmp/supabase_resp.txt -w "%{http_code}" \
+            "${AUTH_ARGS[@]}" \
             "$SUPABASE_URL/rest/v1/smart_dca_watchlist?select=ticker&limit=1")
           echo "Supabase ping HTTP status: $HTTP_CODE"
           if [ "$HTTP_CODE" -ne 200 ]; then
+            echo "Supabase response body:"
+            head -c 500 /tmp/supabase_resp.txt || true
+            echo ""
             exit 1
           fi
