@@ -25,11 +25,14 @@ venv/
 .venv/
 ENV/
 
-# Local SQLite caches & data
+# Local SQLite caches, generated dashboard & personal cache data
+trade_plan.html
 cache/*.db
 cache/*.db-wal
 cache/*.db-shm
 cache/ticker_dca/
+cache/cio_dca/
+cache/watchlist.json
 .hedge-fund-data/
 
 # Environment Variables

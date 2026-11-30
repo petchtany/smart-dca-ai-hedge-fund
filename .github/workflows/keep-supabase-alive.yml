@@ -12,11 +12,11 @@ jobs:
     steps:
       - name: Ping Supabase smart_dca_watchlist
         env:
-          SUPABASE_URL: ${{ secrets.SUPABASE_URL || 'https://beytmdcfrsmolvrmrhzw.supabase.co' }}
+          SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
           SUPABASE_KEY: ${{ secrets.SUPABASE_SERVICE_ROLE_KEY }}
         run: |
-          if [ -z "$SUPABASE_KEY" ]; then
-            echo "SUPABASE_SERVICE_ROLE_KEY secret is not set in GitHub Actions secrets. Skipping."
+          if [ -z "$SUPABASE_URL" ] || [ -z "$SUPABASE_KEY" ]; then
+            echo "SUPABASE_URL or SUPABASE_SERVICE_ROLE_KEY secret is not set. Skipping."
             exit 0
           fi
           HTTP_CODE=$(curl -sS -o /dev/null -w "%{http_code}" \

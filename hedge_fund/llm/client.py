@@ -41,7 +41,28 @@ _GOOGLE_POOL = (
 )
 _GOOGLE_LOCK = threading.Lock()
 _GOOGLE_RR_INDEX = 0
-_GOOGLE_EXHAUSTED: set[str] = set()
+# model -> monotonic timestamp until which the model is skipped (time-based cooldown, never permanent)
+_GOOGLE_COOLDOWN_UNTIL: dict[str, float] = {}
+GOOGLE_DAILY_QUOTA_COOLDOWN_SEC = float(os.environ.get("GOOGLE_DAILY_QUOTA_COOLDOWN_SEC", "3600"))
+GOOGLE_NOT_FOUND_COOLDOWN_SEC = float(os.environ.get("GOOGLE_NOT_FOUND_COOLDOWN_SEC", "86400"))
+
+
+def _google_cooldown(model: str, seconds: float, now: float | None = None) -> None:
+    """Skip `model` for `seconds` (e.g. daily quota exhausted or model not found)."""
+    t = time.monotonic() if now is None else now
+    with _GOOGLE_LOCK:
+        _GOOGLE_COOLDOWN_UNTIL[model] = t + max(0.0, seconds)
+
+
+def _google_cooling_models(now: float | None = None) -> set[str]:
+    """Return models still cooling down; expired cooldowns are pruned so models come back automatically.
+
+    Caller must hold `_GOOGLE_LOCK`.
+    """
+    t = time.monotonic() if now is None else now
+    for m in [m for m, until in _GOOGLE_COOLDOWN_UNTIL.items() if until <= t]:
+        del _GOOGLE_COOLDOWN_UNTIL[m]
+    return set(_GOOGLE_COOLDOWN_UNTIL)
 
 
 class LLMParseError(ValueError):
@@ -106,13 +127,14 @@ class GoogleRotatingLLM:
     def _ordered_candidates(self) -> list[str]:
         global _GOOGLE_RR_INDEX
         with _GOOGLE_LOCK:
-            active = [m for m in _GOOGLE_POOL if m not in _GOOGLE_EXHAUSTED]
+            cooling = _google_cooling_models()
+            active = [m for m in _GOOGLE_POOL if m not in cooling]
             if not active:
                 active = list(_GOOGLE_POOL)
             start = _GOOGLE_RR_INDEX % len(active)
             _GOOGLE_RR_INDEX += 1
             rotated = active[start:] + active[:start]
-            if self.model not in _GOOGLE_EXHAUSTED and self.model not in rotated:
+            if self.model not in cooling and self.model not in rotated:
                 rotated.insert(0, self.model)
             return rotated
 
@@ -145,9 +167,10 @@ class GoogleRotatingLLM:
             except Exception as exc:
                 last_exc = exc
                 err_str = str(exc)
-                if "PerDay" in err_str or "NOT_FOUND" in err_str or "404" in err_str:
-                    with _GOOGLE_LOCK:
-                        _GOOGLE_EXHAUSTED.add(candidate)
+                if "NOT_FOUND" in err_str or "404" in err_str:
+                    _google_cooldown(candidate, GOOGLE_NOT_FOUND_COOLDOWN_SEC)
+                elif "PerDay" in err_str:
+                    _google_cooldown(candidate, GOOGLE_DAILY_QUOTA_COOLDOWN_SEC)
                 elif "429" in err_str or "RESOURCE_EXHAUSTED" in err_str:
                     time.sleep(1.0)
                 continue

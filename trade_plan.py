@@ -28,6 +28,7 @@ from smart_dca.market_data import load_latest_fund_signals
 from smart_dca.report import generate_html_report
 from smart_dca.server import (
     build_portfolio_snapshot,
+    configure_logging,
     ensure_background_server,
     modify_portfolio_tickers,
     serve_api,
@@ -52,45 +53,70 @@ def enable_windows_utf8() -> None:
 def _print_backtest_table(console: Console, bt: dict) -> None:
     rows = bt.get("tickers") or []
     summary = bt.get("summary") or {}
+    benchmark = bt.get("benchmark") or None
     if not rows:
         console.print("[yellow]No backtest results available.[/]")
         return
 
-    table = Table(title=f"Smart DCA vs Fixed DCA Backtest ({bt.get('period', '3y')})")
+    def _fmt_xirr(val: float | None) -> str:
+        return "N/A" if val is None else f"{val:+.1f}%/y"
+
+    table = Table(title=f"Smart DCA (3-Tier Limit) vs Fixed DCA Backtest ({bt.get('period', '3y')})")
     table.add_column("Ticker", style="cyan", no_wrap=True)
     table.add_column("Period")
-    table.add_column("Fixed Return", justify="right")
-    table.add_column("Smart Return", justify="right", style="green")
+    table.add_column("Fixed (XIRR)", justify="right")
+    table.add_column("Smart (XIRR)", justify="right", style="green")
     table.add_column("Alpha", justify="right")
-    table.add_column("Max DD (Fix->Smart)", justify="right")
-    table.add_column("Dip Buys", justify="right")
+    table.add_column("TWRR MaxDD (Fix->Smart)", justify="right")
+    table.add_column("Limit Fills", justify="right")
 
     for r in rows:
         alpha_style = "bold green" if r["alpha_pct"] >= 0 else "bold red"
         table.add_row(
             r["ticker"],
             f"{r['start_date']}..{r['end_date']}",
-            f"{r['fixed_return_pct']:+.2f}%",
-            f"{r['smart_return_pct']:+.2f}%",
+            f"{r['fixed_return_pct']:+.2f}% ({_fmt_xirr(r.get('fixed_xirr_pct'))})",
+            f"{r['smart_return_pct']:+.2f}% ({_fmt_xirr(r.get('smart_xirr_pct'))})",
             f"[{alpha_style}]{r['alpha_pct']:+.2f}%[/]",
             f"{r['fixed_max_dd_pct']:.1f}% -> {r['smart_max_dd_pct']:.1f}%",
             str(r["dip_deployments"]),
         )
     console.print(table)
+    bench_str = ""
+    if benchmark:
+        bench_str = (
+            f"  |  {benchmark.get('label', 'Benchmark')}: "
+            f"{benchmark.get('fixed_return_pct', 0):+.2f}% ({_fmt_xirr(benchmark.get('fixed_xirr_pct'))})"
+        )
     console.print(
         Panel(
-            f"Portfolio Fixed DCA: {summary.get('fixed_return_pct', 0):+.2f}%  |  "
-            f"Smart DCA: {summary.get('smart_return_pct', 0):+.2f}%  |  "
+            f"Fixed DCA: {summary.get('fixed_return_pct', 0):+.2f}% ({_fmt_xirr(summary.get('fixed_xirr_pct'))})  |  "
+            f"Core+Reserve Smart DCA: {summary.get('smart_return_pct', 0):+.2f}% ({_fmt_xirr(summary.get('smart_xirr_pct'))})  |  "
             f"Alpha: {summary.get('portfolio_alpha_pct', 0):+.2f}%  |  "
-            f"Avg MaxDD: {summary.get('avg_fixed_max_dd_pct', 0):.1f}% -> {summary.get('avg_smart_max_dd_pct', 0):.1f}%  |  "
-            f"Smart Wins: {summary.get('smart_wins', 0)}/{summary.get('count', 0)}",
+            f"Avg TWRR MaxDD: {summary.get('avg_fixed_max_dd_pct', 0):.1f}% -> {summary.get('avg_smart_max_dd_pct', 0):.1f}%  |  "
+            f"Wins: {summary.get('smart_wins', 0)}/{summary.get('count', 0)}"
+            f"{bench_str}",
             style="bold cyan",
         )
     )
+    cs = bt.get("cross_sectional")
+    if cs:
+        cs_style = "bold green" if cs.get("alpha_pct", 0) >= 0 else "bold yellow"
+        console.print(
+            Panel(
+                f"100%-Invested Cross-Sectional Portfolio Smart DCA (Zero Cash Drag, {cs['tickers_count']} stocks): "
+                f"Equal-Weight Fixed: {cs['fixed_return_pct']:+.2f}% ({_fmt_xirr(cs.get('fixed_xirr_pct'))})  |  "
+                f"Cross-Sectional Smart: {cs['smart_return_pct']:+.2f}% ({_fmt_xirr(cs.get('smart_xirr_pct'))})  |  "
+                f"Alpha: {cs['alpha_pct']:+.2f}%  |  "
+                f"Portfolio TWRR MaxDD: {cs['fixed_max_dd_pct']:.1f}% -> {cs['smart_max_dd_pct']:.1f}%",
+                style=cs_style,
+            )
+        )
 
 
 def main() -> None:
     enable_windows_utf8()
+    configure_logging()
     console = Console(legacy_windows=False)
 
     args = sys.argv[1:]
@@ -152,7 +178,11 @@ def main() -> None:
             snap["signals_by_ticker"],
             snap["fund_name"],
             fx_usd_thb=snap["fx_usd_thb"],
+            fx_rates=snap.get("fx_rates"),
+            fx_timing=snap.get("fx_timing"),
             macro=snap.get("macro"),
+            portfolio_analytics=snap.get("portfolio_analytics"),
+            holdings_summary=snap.get("holdings_summary"),
         )
         ensure_background_server(Path(__file__), 8765)
         console.print(

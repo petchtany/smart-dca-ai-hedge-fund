@@ -5,9 +5,11 @@ from __future__ import annotations
 import base64
 from collections import defaultdict, deque
 from datetime import datetime, timedelta, timezone
+import gzip
 import hmac
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
+import logging
 import os
 from pathlib import Path
 import re
@@ -24,7 +26,9 @@ from .cio import populate_cio_advices
 from .config import (
     ADMIN_TOKEN,
     ALLOWED_ORIGIN,
+    BACKTEST_CACHE_TTL_SEC,
     BIND_HOST,
+    LOG_LEVEL,
     MAX_CONCURRENT_CONNECTIONS,
     MAX_PORTFOLIO_TICKERS,
     MAX_REQUEST_BODY_BYTES,
@@ -35,21 +39,58 @@ from .config import (
     RATE_LIMIT_WINDOW_SEC,
     ROOT_DIR,
     SOCKET_TIMEOUT_SEC,
+    TRUSTED_PROXY_HOPS,
     TRUST_PROXY,
 )
 from .market_data import (
     _fetch_chart_direct,
     _read_text_safe,
+    compute_portfolio_analytics,
+    enrich_with_holdings,
     fetch_all_tickers_batch,
+    fetch_fx_timing_zone,
     fetch_macro_radar,
-    get_usd_thb_rate,
+    get_fx_rates,
     load_latest_fund_signals,
 )
 from .report import generate_html_report
 from .storage import get_store
 
+logger = logging.getLogger(__name__)
 _SYNC_LOCK = threading.RLock()
 _TICKER_RE = re.compile(r"^[A-Z0-9.\-^=]{1,15}$")
+
+
+def configure_logging() -> None:
+    """Configure structured logging for Smart DCA when no handler is attached yet."""
+    root = logging.getLogger()
+    if not root.handlers:
+        level = getattr(logging, LOG_LEVEL, logging.INFO)
+        logging.basicConfig(
+            level=level,
+            format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
+            datefmt="%Y-%m-%d %H:%M:%S",
+        )
+
+
+def extract_client_ip(
+    headers: Any,
+    peer_ip: str | None,
+    trust_proxy: bool = TRUST_PROXY,
+    trusted_hops: int = TRUSTED_PROXY_HOPS,
+) -> str:
+    """Extract client IP safely without trusting spoofable leftmost X-Forwarded-For values."""
+    if trust_proxy:
+        xff = (headers.get("X-Forwarded-For") or "").strip()
+        if xff:
+            parts = [p.strip() for p in xff.split(",") if p.strip()]
+            if parts:
+                hops = max(1, int(trusted_hops))
+                return parts[-hops] if len(parts) >= hops else parts[0]
+        x_real_ip = (headers.get("X-Real-IP") or "").strip()
+        if x_real_ip:
+            return x_real_ip
+    return peer_ip or "unknown"
 
 
 class SlidingWindowRateLimiter:
@@ -156,27 +197,49 @@ def build_portfolio_snapshot(
     force_cio: bool = False,
     cli_tickers: list[str] | None = None,
 ) -> dict[str, Any]:
-    """Fetch batch prices, split-cached fundamentals, FX rate, and smart-TTL CIO analyses."""
+    """Fetch batch prices, split-cached fundamentals, live multi-currency FX rates, and smart-TTL CIO analyses."""
+    store = get_store()
     if force_refresh:
-        # Pull latest cloud updates (e.g. morning GitHub Actions fundamentals + CIO) before refreshing prices
-        get_store().sync_from_cloud()
-    fund_name, default_tickers, ai_weights, signals_by_ticker = load_latest_fund_signals()
+        # Pull latest cloud updates (e.g. morning GitHub Actions fundamentals + CIO + holdings) before refreshing prices
+        store.sync_from_cloud()
+    fund_name, default_tickers, ai_weights, signals_by_ticker = load_latest_fund_signals(store=store)
     tickers = cli_tickers if cli_tickers else default_tickers
-    fx_usd_thb = get_usd_thb_rate(force_refresh=force_refresh)
-    macro = fetch_macro_radar(force_refresh=force_refresh)
+    macro = fetch_macro_radar(force_refresh=force_refresh, store=store)
+    fx_timing = fetch_fx_timing_zone(force_refresh=force_refresh, store=store)
     results = fetch_all_tickers_batch(
         tickers,
         force_refresh=force_refresh,
         force_fundamentals=force_fundamentals,
         signals_by_ticker=signals_by_ticker,
+        store=store,
+        macro=macro,
     )
+    currencies = {"USD", "THB"} | {str(r.get("currency") or "USD").upper() for r in results}
+    fx_rates = get_fx_rates(currencies, force_refresh=force_refresh, store=store)
+    fx_usd_thb = fx_rates.get("THB", 34.5)
+    holdings = store.load_holdings()
+    holdings_summary = enrich_with_holdings(results, holdings, fx_rates=fx_rates)
+    portfolio_analytics = compute_portfolio_analytics(results)
     if results:
-        populate_cio_advices(results, signals_by_ticker, force_refresh=force_cio, macro=macro)
+        populate_cio_advices(
+            results,
+            signals_by_ticker,
+            force_refresh=force_cio,
+            store=store,
+            macro=macro,
+            portfolio_analytics=portfolio_analytics,
+            fx_timing=fx_timing,
+        )
     return {
         "fund_name": fund_name,
         "tickers": tickers,
         "fx_usd_thb": fx_usd_thb,
+        "fx_rates": fx_rates,
+        "fx_timing": fx_timing,
         "macro": macro,
+        "holdings": holdings,
+        "holdings_summary": holdings_summary,
+        "portfolio_analytics": portfolio_analytics,
         "ai_weights": ai_weights,
         "signals_by_ticker": signals_by_ticker,
         "results": results,
@@ -195,11 +258,133 @@ def sync_report_quietly(force_refresh: bool = False, force_cio: bool = False) ->
                     snap["signals_by_ticker"],
                     snap["fund_name"],
                     fx_usd_thb=snap["fx_usd_thb"],
+                    fx_rates=snap.get("fx_rates"),
+                    fx_timing=snap.get("fx_timing"),
                     macro=snap.get("macro"),
+                    portfolio_analytics=snap.get("portfolio_analytics"),
+                    holdings_summary=snap.get("holdings_summary"),
                 )
+            logger.warning("sync_report_quietly produced zero stock results")
         except Exception:
-            pass
+            logger.exception("Failed to sync Smart DCA report")
     return None
+
+
+_BACKTEST_CACHE: dict[tuple[tuple[str, ...], str], tuple[float, dict[str, Any]]] = {}
+_BACKTEST_LOCK = threading.Lock()
+_BG_REFRESH_RUNNING = threading.Event()
+
+
+def get_backtest_cached(
+    tickers: list[str],
+    period: str,
+    ttl_sec: float = BACKTEST_CACHE_TTL_SEC,
+    now: float | None = None,
+) -> tuple[dict[str, Any], bool]:
+    """Return (backtest_result, cache_hit). Results are cached per (tickers, period) for `ttl_sec`.
+
+    The lock is held while computing so concurrent identical requests don't each download 3-5y of history.
+    """
+    key = (tuple(sorted(set(tickers))), period)
+    with _BACKTEST_LOCK:
+        t = time.monotonic() if now is None else now
+        cached = _BACKTEST_CACHE.get(key)
+        if cached and (t - cached[0]) < ttl_sec:
+            return cached[1], True
+        result = run_portfolio_backtest(list(tickers), period=period)
+        # Don't cache empty results (likely a transient Yahoo failure)
+        if result.get("tickers"):
+            for k in [k for k, (ts, _) in _BACKTEST_CACHE.items() if (t - ts) >= ttl_sec]:
+                del _BACKTEST_CACHE[k]
+            _BACKTEST_CACHE[key] = (t, result)
+        return result, False
+
+
+def clear_backtest_cache() -> None:
+    with _BACKTEST_LOCK:
+        _BACKTEST_CACHE.clear()
+
+
+def trigger_background_refresh(force_refresh: bool = True) -> bool:
+    """Regenerate the dashboard in a background thread. Returns False if a refresh is already running."""
+    if _BG_REFRESH_RUNNING.is_set():
+        return False
+    _BG_REFRESH_RUNNING.set()
+
+    def _run() -> None:
+        try:
+            sync_report_quietly(force_refresh=force_refresh)
+        finally:
+            _BG_REFRESH_RUNNING.clear()
+
+    threading.Thread(target=_run, name="smart-dca-bg-refresh", daemon=True).start()
+    return True
+
+
+def maybe_gzip(data: bytes, accept_encoding: str | None, min_size: int = 1024) -> tuple[bytes, bool]:
+    """Gzip-compress `data` when the client accepts gzip and the payload is large enough."""
+    if len(data) < min_size or "gzip" not in (accept_encoding or "").lower():
+        return data, False
+    return gzip.compress(data, compresslevel=6), True
+
+
+GENERATING_PAGE_HTML = """<!DOCTYPE html>
+<html lang="th"><head><meta charset="utf-8"><meta http-equiv="refresh" content="8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Smart DCA — กำลังเตรียมข้อมูล</title>
+<style>body{font-family:'Segoe UI',Tahoma,sans-serif;background:#090d16;color:#f1f5f9;display:flex;
+align-items:center;justify-content:center;min-height:100vh;margin:0;text-align:center}
+.box{max-width:420px;padding:24px}.muted{color:#94a3b8;font-size:14px}</style></head>
+<body><div class="box"><h2>⏳ กำลังดึงราคาและวิเคราะห์หุ้น...</h2>
+<p class="muted">ครั้งแรกอาจใช้เวลา 30–90 วินาที หน้านี้จะรีเฟรชอัตโนมัติ</p></div></body></html>
+""".encode("utf-8")
+
+
+def update_holdings_payload(payload: dict[str, Any]) -> tuple[bool, str, dict[str, dict[str, float]]]:
+    """Validate and save user holdings & target weights (single ticker or full batch)."""
+    import math
+
+    def _valid_nonneg(val: Any, upper: float = 1e12) -> float | None:
+        if val is None or val == "":
+            return 0.0
+        try:
+            f = float(val)
+            if math.isnan(f) or math.isinf(f) or f < 0 or f > upper:
+                return None
+            return f
+        except (ValueError, TypeError):
+            return None
+
+    with _SYNC_LOCK:
+        store = get_store()
+        if isinstance(payload.get("holdings"), list):
+            new_map: dict[str, dict[str, float]] = {}
+            for item in payload["holdings"][:MAX_PORTFOLIO_TICKERS]:
+                if not isinstance(item, dict):
+                    continue
+                tkr = validate_ticker(str(item.get("ticker") or ""))
+                if not tkr:
+                    return False, "รูปแบบชื่อหุ้นในพอร์ตไม่ถูกต้อง", {}
+                sh = _valid_nonneg(item.get("shares"))
+                ac = _valid_nonneg(item.get("avg_cost"))
+                tw = _valid_nonneg(item.get("target_weight_pct"), upper=100.0)
+                if sh is None or ac is None or tw is None:
+                    return False, f"ตัวเลขพอร์ตของ {tkr} ไม่ถูกต้อง (ต้องเป็นค่าไม่ติดลบ)", {}
+                new_map[tkr] = {"shares": sh, "avg_cost": ac, "target_weight_pct": tw}
+            saved = store.save_holdings(new_map)
+        else:
+            tkr = validate_ticker(str(payload.get("ticker") or ""))
+            if not tkr:
+                return False, "กรุณาระบุชื่อหุ้นที่ถูกต้อง", {}
+            sh = _valid_nonneg(payload.get("shares"))
+            ac = _valid_nonneg(payload.get("avg_cost"))
+            tw = _valid_nonneg(payload.get("target_weight_pct"), upper=100.0)
+            if sh is None or ac is None or tw is None:
+                return False, f"ตัวเลขพอร์ตของ {tkr} ไม่ถูกต้อง", {}
+            saved = store.upsert_holding(tkr, sh, ac, tw)
+
+        sync_report_quietly(force_refresh=False)
+        return True, "บันทึกข้อมูลพอร์ตจริงและสัดส่วนเป้าหมายเรียบร้อยแล้ว", saved
 
 
 def modify_portfolio_tickers(add: list[str] | None = None, remove: list[str] | None = None) -> tuple[bool, str]:
@@ -281,8 +466,11 @@ def modify_portfolio_tickers(add: list[str] | None = None, remove: list[str] | N
         return True, "อัปเดตรายชื่อหุ้นและวิเคราะห์ด้วย AI เรียบร้อยแล้ว"
 
 
-def serve_api(port: int = 8765) -> None:
+def create_api_server(host: str = BIND_HOST, port: int = 8765) -> BoundedThreadingHTTPServer:
+    """Create a configured BoundedThreadingHTTPServer without starting the blocking loop."""
+    configure_logging()
     limiter = SlidingWindowRateLimiter()
+    actual_port = port
 
     class Handler(BaseHTTPRequestHandler):
         def setup(self) -> None:
@@ -293,14 +481,11 @@ def serve_api(port: int = 8765) -> None:
                 pass
 
         def log_message(self, format: str, *args) -> None:
-            pass
+            logger.info("%s - %s", self._client_ip(), format % args)
 
         def _client_ip(self) -> str:
-            if TRUST_PROXY:
-                forwarded = (self.headers.get("X-Forwarded-For") or "").split(",")[0].strip()
-                if forwarded:
-                    return forwarded
-            return self.client_address[0] if self.client_address else "unknown"
+            peer_ip = self.client_address[0] if self.client_address else None
+            return extract_client_ip(self.headers, peer_ip, trust_proxy=TRUST_PROXY, trusted_hops=TRUSTED_PROXY_HOPS)
 
         def _send_security_headers(self) -> None:
             self.send_header("X-Content-Type-Options", "nosniff")
@@ -329,13 +514,26 @@ def serve_api(port: int = 8765) -> None:
                 self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
                 self.send_header("Access-Control-Allow-Headers", "Content-Type, X-API-Key, Authorization")
 
-        def _send_json(self, obj: Any, status: int = 200) -> None:
-            resp_bytes = json.dumps(obj, ensure_ascii=False).encode("utf-8")
+        def _send_bytes(self, data: bytes, content_type: str, status: int = 200, extra_headers: dict[str, str] | None = None) -> None:
+            body, gzipped = maybe_gzip(data, self.headers.get("Accept-Encoding"))
             self.send_response(status)
             self._send_security_headers()
-            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("Content-Type", content_type)
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Vary", "Accept-Encoding")
+            if gzipped:
+                self.send_header("Content-Encoding", "gzip")
+            for k, v in (extra_headers or {}).items():
+                self.send_header(k, v)
             self.end_headers()
-            self.wfile.write(resp_bytes)
+            self.wfile.write(body)
+
+        def _send_json(self, obj: Any, status: int = 200) -> None:
+            self._send_bytes(
+                json.dumps(obj, ensure_ascii=False).encode("utf-8"),
+                "application/json; charset=utf-8",
+                status=status,
+            )
 
         def do_OPTIONS(self) -> None:
             self.send_response(204)
@@ -350,7 +548,7 @@ def serve_api(port: int = 8765) -> None:
                 st = get_store()
                 self._send_json({
                     "ok": True,
-                    "version": "4.0",
+                    "version": "4.1",
                     "auth_required": bool(ADMIN_TOKEN),
                     "protect_read": PROTECT_READ,
                     "supabase_sync": st.supabase_sync_enabled,
@@ -386,40 +584,66 @@ def serve_api(port: int = 8765) -> None:
                     "ok": True,
                     "updated_at": snap["updated_at"],
                     "fx_usd_thb": snap["fx_usd_thb"],
+                    "fx_rates": snap.get("fx_rates", {}),
+                    "fx_timing": snap.get("fx_timing"),
                     "macro": snap.get("macro"),
+                    "holdings": snap.get("holdings", {}),
+                    "holdings_summary": snap.get("holdings_summary"),
+                    "portfolio_analytics": snap.get("portfolio_analytics"),
                     "count": len(items),
                     "stocks": sorted(items, key=lambda x: x["dip_score"], reverse=True),
                 })
                 return
 
+            if parsed.path == "/api/holdings":
+                self._send_json({"ok": True, "holdings": get_store().load_holdings()})
+                return
+
             if parsed.path == "/api/backtest":
-                if not limiter.allow(self._client_ip()):
-                    self._send_json({"ok": False, "message": "Too many requests, please wait."}, status=429)
-                    return
                 period = qs.get("period", ["3y"])[0]
                 if period not in ("1y", "2y", "3y", "5y"):
                     period = "3y"
                 _, tickers, _, _ = load_latest_fund_signals()
-                bt = run_portfolio_backtest(tickers, period=period)
-                self._send_json(bt)
+                key = (tuple(sorted(set(tickers))), period)
+                with _BACKTEST_LOCK:
+                    cached = _BACKTEST_CACHE.get(key)
+                    is_warm = bool(cached and (time.monotonic() - cached[0]) < BACKTEST_CACHE_TTL_SEC)
+                # Only rate-limit expensive cache misses
+                if not is_warm and not limiter.allow(self._client_ip()):
+                    self._send_json({"ok": False, "message": "Too many requests, please wait."}, status=429)
+                    return
+                bt, hit = get_backtest_cached(tickers, period)
+                self._send_json({**bt, "cached": hit})
+                return
+
+            if parsed.path not in ("/", "/index.html"):
+                self._send_json({"ok": False, "message": "Not found"}, status=404)
                 return
 
             html_file = ROOT_DIR / "trade_plan.html"
             thai_tz = timezone(timedelta(hours=7))
             if not html_file.exists():
-                sync_report_quietly(force_refresh=True)
-            else:
-                file_day = datetime.fromtimestamp(html_file.stat().st_mtime, tz=thai_tz).strftime("%Y-%m-%d")
-                today_day = datetime.now(thai_tz).strftime("%Y-%m-%d")
-                if file_day != today_day:
-                    sync_report_quietly(force_refresh=True)
+                # Never block the request on a full market-data + AI refresh (Render cold start timeouts)
+                trigger_background_refresh(force_refresh=True)
+                self._send_bytes(
+                    GENERATING_PAGE_HTML,
+                    "text/html; charset=utf-8",
+                    status=503,
+                    extra_headers={"Retry-After": "8", "Cache-Control": "no-store"},
+                )
+                return
 
-            data = html_file.read_bytes() if html_file.exists() else b"<h1>Generating...</h1>"
-            self.send_response(200)
-            self._send_security_headers()
-            self.send_header("Content-Type", "text/html; charset=utf-8")
-            self.end_headers()
-            self.wfile.write(data)
+            file_day = datetime.fromtimestamp(html_file.stat().st_mtime, tz=thai_tz).strftime("%Y-%m-%d")
+            today_day = datetime.now(thai_tz).strftime("%Y-%m-%d")
+            if file_day != today_day:
+                # Serve yesterday's dashboard immediately; refresh happens in the background
+                trigger_background_refresh(force_refresh=True)
+
+            self._send_bytes(
+                html_file.read_bytes(),
+                "text/html; charset=utf-8",
+                extra_headers={"Cache-Control": "no-cache"},
+            )
 
         def do_POST(self) -> None:
             if not is_authorized_request(self.headers):
@@ -449,24 +673,44 @@ def serve_api(port: int = 8765) -> None:
                 self._send_json({"ok": False, "message": "Invalid JSON body"}, status=400)
                 return
 
+            req_path = urlparse(self.path).path
             raw_tickers = str(payload.get("tickers") or "")
-            if self.path.startswith("/api/add"):
+            status_code = 200
+            if req_path == "/api/add":
                 ok, msg = modify_portfolio_tickers(add=[raw_tickers])
-            elif self.path.startswith("/api/remove"):
+                status_code = 200 if ok else 400
+            elif req_path == "/api/remove":
                 ok, msg = modify_portfolio_tickers(remove=[raw_tickers])
-            elif self.path.startswith("/api/refresh"):
-                sync_report_quietly(force_refresh=True)
-                ok, msg = True, "อัปเดตราคาล่าสุดเรียบร้อยแล้ว"
+                status_code = 200 if ok else 400
+            elif req_path == "/api/holdings":
+                ok, msg, saved = update_holdings_payload(payload)
+                self._send_json({"ok": ok, "message": msg, "holdings": saved}, status=200 if ok else 400)
+                return
+            elif req_path == "/api/refresh":
+                clear_backtest_cache()
+                out_path = sync_report_quietly(force_refresh=True)
+                if out_path is not None:
+                    ok, msg = True, "อัปเดตราคาล่าสุดเรียบร้อยแล้ว"
+                else:
+                    ok, msg = False, "ไม่สามารถอัปเดตราคาล่าสุดได้ในขณะนี้ กรุณาลองใหม่อีกครั้ง"
+                    status_code = 503
             else:
                 self._send_json({"ok": False, "message": "Unknown endpoint"}, status=404)
                 return
 
-            self._send_json({"ok": ok, "message": msg}, status=200 if ok else 400)
+            self._send_json({"ok": ok, "message": msg}, status=status_code)
 
+    server_inst = BoundedThreadingHTTPServer((host, actual_port), Handler)
+    actual_port = server_inst.server_address[1]
+    return server_inst
+
+
+def serve_api(port: int = 8765) -> None:
     actual_port = int(os.environ.get("PORT", port))
-    server = BoundedThreadingHTTPServer((BIND_HOST, actual_port), Handler)
-    print(f"Smart DCA Web API Server v4.0 (Hardened) running on {BIND_HOST}:{actual_port} (Press Ctrl+C to stop)")
-    server.serve_forever()
+    server_inst = create_api_server(host=BIND_HOST, port=actual_port)
+    logger.info("Smart DCA Web API Server v4.1 (Hardened) running on %s:%s", BIND_HOST, actual_port)
+    print(f"Smart DCA Web API Server v4.1 (Hardened) running on {BIND_HOST}:{actual_port} (Press Ctrl+C to stop)")
+    server_inst.serve_forever()
 
 
 def ensure_background_server(script_path: Path, port: int = 8765) -> bool:

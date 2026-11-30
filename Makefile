@@ -13,4 +13,4 @@ console:
 	poetry run textual console
 
 test:
-	poetry run pytest hedge_fund/
+	poetry run pytest hedge_fund/ smart_dca/

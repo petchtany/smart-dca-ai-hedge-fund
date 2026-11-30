@@ -36,14 +36,33 @@ FUNDAMENTALS_CACHE_TTL_SEC = int(os.environ.get("FUNDAMENTALS_CACHE_TTL_SEC", "8
 FX_CACHE_TTL_SEC = int(os.environ.get("FX_CACHE_TTL_SEC", "3600"))                # 1 hour
 CIO_CACHE_TTL_SEC = int(os.environ.get("CIO_CACHE_TTL_DAYS", "7")) * 86400        # 7 days
 CIO_PRICE_DRIFT_PCT = float(os.environ.get("CIO_PRICE_DRIFT_PCT", "8.0"))         # Re-analyze if price moves >= 8%
+BACKTEST_CACHE_TTL_SEC = int(os.environ.get("BACKTEST_CACHE_TTL_SEC", "21600"))   # 6 hours
 
 DEFAULT_TICKERS = ["TSM", "MU", "NVDA", "MSFT", "GOOGL", "META", "PLTR", "RKLB"]
 DEFAULT_FX_USD_THB = 34.5
+
+# Fallback FX rates (currency units per 1 USD) when Yahoo Finance FX is unavailable
+DEFAULT_FX_RATES: dict[str, float] = {
+    "USD": 1.0,
+    "THB": DEFAULT_FX_USD_THB,
+    "EUR": 0.92,
+    "GBP": 0.79,
+    "JPY": 152.0,
+    "HKD": 7.80,
+    "SGD": 1.34,
+    "CNY": 7.25,
+    "KRW": 1380.0,
+    "TWD": 32.2,
+    "AUD": 1.53,
+    "CAD": 1.38,
+}
 
 # Security & Reliability settings
 ADMIN_TOKEN = os.environ.get("SMART_DCA_ADMIN_TOKEN", "").strip()
 PROTECT_READ = os.environ.get("SMART_DCA_PROTECT_READ", "0").strip() == "1"
 TRUST_PROXY = os.environ.get("SMART_DCA_TRUST_PROXY", "1" if os.environ.get("PORT") else "0").strip() == "1"
+TRUSTED_PROXY_HOPS = max(1, int(os.environ.get("SMART_DCA_TRUSTED_PROXY_HOPS", "1")))
+LOG_LEVEL = os.environ.get("SMART_DCA_LOG_LEVEL", "INFO").upper().strip()
 ALLOWED_ORIGIN = os.environ.get("SMART_DCA_ALLOWED_ORIGIN", "").strip()
 BIND_HOST = os.environ.get("SMART_DCA_HOST", "0.0.0.0" if os.environ.get("PORT") else "127.0.0.1")
 MAX_REQUEST_BODY_BYTES = 16 * 1024  # 16 KB max POST body
@@ -82,6 +101,22 @@ CURRENCY_SYMBOLS: dict[str, str] = {
     "AUD": "A$",
     "CAD": "C$",
 }
+
+# Approximate sector median Forward P/E benchmarks for sector-relative valuation scoring
+SECTOR_FORWARD_PE_BENCHMARKS: dict[str, float] = {
+    "Technology": 28.0,
+    "Communication Services": 22.0,
+    "Healthcare": 20.0,
+    "Consumer Cyclical": 22.0,
+    "Consumer Defensive": 20.0,
+    "Industrials": 20.0,
+    "Financial Services": 13.0,
+    "Energy": 12.0,
+    "Utilities": 17.0,
+    "Basic Materials": 15.0,
+    "Real Estate": 18.0,
+}
+DEFAULT_SECTOR_FORWARD_PE = 22.0
 
 SUFFIX_CURRENCY_MAP: dict[str, str] = {
     ".BK": "THB",

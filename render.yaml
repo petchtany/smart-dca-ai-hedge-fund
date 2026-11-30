@@ -11,7 +11,9 @@ services:
         sync: false
       - key: SMART_DCA_ADMIN_TOKEN
         generateValue: true
+      - key: SMART_DCA_PROTECT_READ
+        value: "1"
       - key: SUPABASE_URL
-        value: https://beytmdcfrsmolvrmrhzw.supabase.co
+        sync: false
       - key: SUPABASE_SERVICE_ROLE_KEY
         sync: false
