@@ -603,19 +603,25 @@ def test_portfolio_analytics_and_trim_signal(tmp_path: Path) -> None:
     assert any("NVDA–AVGO" in p["pair"] for p in pa["high_corr_pairs"])
     assert len(pa["warnings"]) >= 2
 
-    # CIO fallback includes Bear Case, and HTML report renders Risk Strip + Bear Case
+    # CIO v4 fallback includes structured Bear Case, Verdict, and HTML report renders Risk Strip + Bear Case + Price at analysis
     from smart_dca import cio
     st = storage.SmartDCAStore(db_path=tmp_path / "cio.db", supabase_url="", supabase_key="", github_token="", gist_id="")
     with patch("smart_dca.cio.make_llm", side_effect=RuntimeError("offline")):
         hot["cio_advice"] = cio.generate_cio_thai_analysis(hot, [], force_refresh=True, store=st, portfolio_analytics=pa)
-    assert "bear_case_and_exit_trigger" in hot["cio_advice"]
-    assert "ร้อนแรง" in hot["cio_advice"]["bear_case_and_exit_trigger"]
+    assert hot["cio_advice"]["verdict"] in cio.VALID_VERDICTS
+    assert hot["cio_advice"]["verdict"] == "WAIT"
+    assert hot["cio_advice"]["confidence"] in cio.VALID_CONFIDENCE
+    assert len(hot["cio_advice"]["bull_case"]) >= 2
+    assert len(hot["cio_advice"]["bear_case"]) >= 2
+    assert any("ร้อนแรง" in b for b in hot["cio_advice"]["bear_case"])
+    assert hot["cio_advice"]["_meta"]["price_at_analysis"] == pytest.approx(hot["close"])
 
     with patch.object(report, "ROOT_DIR", tmp_path):
         out = report.generate_html_report([hot], {}, {}, None, portfolio_analytics=pa)
     html = out.read_text(encoding="utf-8")
     assert "risk-strip" in html
     assert "cio-bear-item" in html
+    assert "ราคา ณ ตอนวิเคราะห์" in html
     assert "Quality" in html
 
 
@@ -785,3 +791,319 @@ def test_stabilization_filter_and_fx_timing_zone(tmp_path: Path) -> None:
     assert "holdingsPanel" in html
     assert "FCF Yield" in html
     assert "บาทแข็ง" in html
+
+
+# ---------------------------------------------------------------------------
+# 10. Skeptical CIO Auditor v4, Currency Conversion, EPS Beat/Miss, Op Income
+#     Anomaly Flags, Percentile Rank Calibration, ±5% Tier Labels & Validators
+# ---------------------------------------------------------------------------
+
+def test_adr_currency_conversion_tsm_twd_to_usd(tmp_path: Path) -> None:
+    market_data._reset_crumb_breaker()
+    st = storage.SmartDCAStore(db_path=tmp_path / "tsm.db", supabase_url="", supabase_key="", github_token="", gist_id="")
+
+    cols = pd.to_datetime(["2025-12-31", "2025-09-30"])
+    inc_df = pd.DataFrame(
+        {
+            cols[0]: [900_000_000_000.0, 420_000_000_000.0, 360_000_000_000.0],
+            cols[1]: [800_000_000_000.0, 360_000_000_000.0, 310_000_000_000.0],
+        },
+        index=["Total Revenue", "Operating Income", "Net Income"],
+    )
+
+    fake_t = MagicMock()
+    fake_t.info = {
+        "longName": "Taiwan Semiconductor Manufacturing",
+        "sector": "Technology",
+        "industry": "Semiconductors",
+        "currency": "USD",
+        "financialCurrency": "TWD",
+        "totalRevenue": 3_200_000_000_000.0,
+        "freeCashflow": 960_000_000_000.0,
+        "marketCap": 1_000_000_000_000.0,
+        "forwardPE": 22.0,
+    }
+    fake_t.quarterly_income_stmt = inc_df
+    fake_t.earnings_history = None
+    fake_t.calendar = None
+    fake_t.news = [{"content": {"title": "TSM ramps 2nm fabs"}}]
+
+    with (
+        patch("smart_dca.market_data.yf.Ticker", return_value=fake_t),
+        patch("smart_dca.market_data.get_fx_rate_to_usd", side_effect=lambda c, store=None: 1.0 if c == "USD" else 32.0),
+        patch("smart_dca.market_data._fetch_google_news_rss", return_value=[]),
+    ):
+        fund = market_data._fetch_fundamentals_for_ticker("TSM", force_refresh=True, store=st)
+
+    assert fund["currency"] == "USD"
+    assert fund["financial_currency"] == "TWD"
+    assert fund["financial_currency_symbol"] == "$"
+    assert fund["financial_currency_converted"] == "TWD->USD"
+    # 900B TWD / 32 = 28.125B USD
+    latest_q = fund["quarterly_trend"][-1]
+    assert latest_q["revenue"] == pytest.approx(900e9 / 32.0, rel=1e-3)
+    assert latest_q["operating_income"] == pytest.approx(420e9 / 32.0, rel=1e-3)
+    assert fund["fcf"] == pytest.approx(960e9 / 32.0, rel=1e-3)
+    assert fund["fcf_margin"] == pytest.approx(0.30, abs=0.01)
+
+
+def test_compute_eps_surprise_consistent_formula_and_zero_neg_est() -> None:
+    # Standard positive estimate: (actual - est) / |est| * 100
+    pct1, diff1, beat1 = market_data.compute_eps_surprise(actual=2.20, estimate=2.00)
+    assert beat1 is True
+    assert pct1 == pytest.approx(10.0)
+    assert diff1 == pytest.approx(0.20)
+
+    # Negative estimate (e.g. IONQ): no exploding %, returns per-share diff instead
+    pct_neg, diff_neg, beat_neg = market_data.compute_eps_surprise(actual=-0.10, estimate=-0.18)
+    assert beat_neg is True
+    assert pct_neg is None
+    assert diff_neg == pytest.approx(0.08)
+
+    # Near-zero estimate: avoids division blow-up
+    pct_near, diff_near, _ = market_data.compute_eps_surprise(actual=0.04, estimate=0.01)
+    assert pct_near is None
+    assert diff_near == pytest.approx(0.03)
+
+
+def test_quarterly_operating_income_and_anomaly_flags() -> None:
+    cols = pd.to_datetime(["2025-12-31", "2025-09-30"])
+    # Q4 has Net Income > 80% net margin & > 1.5x Op Income; Q3 has Net Margin < -100%
+    inc_df = pd.DataFrame(
+        {
+            cols[0]: [100_000_000.0, 20_000_000.0, 95_000_000.0],
+            cols[1]: [50_000_000.0, -30_000_000.0, -75_000_000.0],
+        },
+        index=["Total Revenue", "Operating Income", "Net Income"],
+    )
+    fake_t = MagicMock()
+    fake_t.quarterly_income_stmt = inc_df
+    trend, _ = market_data._extract_quarterly_trend_and_dilution(fake_t)
+    assert len(trend) == 2
+    assert trend[0]["operating_income"] == pytest.approx(-30_000_000.0)
+    assert trend[0]["anomaly_flag"] is not None
+    assert "-100%" in trend[0]["anomaly_flag"]
+    assert trend[1]["operating_income"] == pytest.approx(20_000_000.0)
+    assert trend[1]["anomaly_flag"] is not None
+    assert "95.0%" in trend[1]["anomaly_flag"]
+    assert "Operating Income" in trend[1]["anomaly_flag"]
+
+
+def test_percentile_calibration_prevents_99_saturation_and_penalizes_risks() -> None:
+    # Create 4 dipping stocks with different valuation / cyclical / earnings profiles
+    dip_prices = [120.0] * 40 + list(np.linspace(120.0, 82.0, 40))
+    df = _make_ohlcv(dip_prices)
+
+    base = {
+        "sector": "Technology",
+        "rev_growth": 0.28,
+        "earn_growth": 0.30,
+        "roe": 0.32,
+        "gross_margin": 0.65,
+        "op_margin": 0.32,
+        "fcf": 8e9,
+        "debt_to_eq": 30.0,
+        "forward_pe": 22.0,
+        "peg_ratio": 1.1,
+        "target_mean": 125.0,
+    }
+    clean = market_data.compute_dip_metrics("CLEAN", df, {**base, "company_name": "CleanTech"})
+    rich_peg = market_data.compute_dip_metrics("RICH", df, {**base, "company_name": "RichTech", "peg_ratio": 3.2, "forward_pe": 48.0})
+    near_earn = market_data.compute_dip_metrics("EARN", df, {**base, "company_name": "EarnSoon", "days_to_earnings": 10, "next_earnings_date": "2026-12-10"})
+    cyc_peak = market_data.compute_dip_metrics(
+        "MU", df, {**base, "company_name": "Micron", "industry": "Semiconductors", "forward_pe": 10.0, "op_margin": 0.35}
+    )
+    assert clean and rich_peg and near_earn and cyc_peak
+    assert cyc_peak["is_cyclical"] is True
+    assert near_earn["earnings_guard_active"] is True
+    assert clean["raw_dip_score"] > rich_peg["raw_dip_score"]
+    assert clean["raw_dip_score"] > near_earn["raw_dip_score"]
+    assert clean["raw_dip_score"] > cyc_peak["raw_dip_score"]
+
+    batch = [clean, rich_peg, near_earn, cyc_peak]
+    market_data.apply_cross_sectional_percentile_scores(batch)
+    scores = [x["dip_score"] for x in batch]
+    assert max(scores) <= 94
+    assert len(set(scores)) >= 3  # No multi-stock 99 saturation
+    assert clean["dip_score"] > rich_peg["dip_score"]
+
+
+def test_tier_reference_label_only_cites_levels_within_5_pct() -> None:
+    refs = [
+        ("Volume Node", 101.0),  # +1% from 100 -> INCLUDED
+        ("Fib 38.2%", 96.5),     # -3.5% from 100 -> INCLUDED
+        ("EMA 200", 75.0),       # -25% from 100 -> EXCLUDED
+    ]
+    lbl = market_data.build_tier_reference_label(100.0, refs, "$", close=108.0, atr=3.0, max_pct_diff=5.0)
+    assert "Volume Node" in lbl
+    assert "Fib 38.2%" in lbl
+    assert "EMA 200" not in lbl
+
+    # When nothing is within ±5%, falls back to ATR distance without citing far levels
+    far_lbl = market_data.build_tier_reference_label(100.0, [("EMA 200", 70.0), ("Low 1 ปี", 60.0)], "$", close=110.0, atr=4.0, max_pct_diff=5.0)
+    assert "EMA 200" not in far_lbl
+    assert "Low 1 ปี" not in far_lbl
+    assert "ATR" in far_lbl
+
+
+def test_cio_validator_retries_on_hype_and_missing_bear_case(tmp_path: Path) -> None:
+    from smart_dca import cio
+
+    df = _make_ohlcv([100.0] * 40 + list(np.linspace(100.0, 86.0, 40)))
+    info = market_data.compute_dip_metrics(
+        "MU",
+        df,
+        {"company_name": "Micron", "sector": "Technology", "industry": "Semiconductors", "forward_pe": 11.0, "op_margin": 0.34, "headlines": []},
+    )
+    assert info is not None
+    assert info["is_cyclical"] is True
+
+    bad_resp = json.dumps(
+        {
+            "verdict": "ACCUMULATE",
+            "confidence": "high",
+            "headline": "โอกาสทองถูกมากซื้อเลย",
+            "dip_cause": "ตลาดลง",
+            "value_trap_check": ["ไม่ใช่ Value Trap แน่นอน"],
+            "bull_case": ["โตดี"],
+            "bear_case": [],
+            "key_risks": ["ดอกเบี้ย"],
+            "what_would_change_my_mind": "งบแย่",
+            "dca_sizing_note": "ซื้อเลย",
+            "data_quality_flags": [],
+        },
+        ensure_ascii=False,
+    )
+    good_resp = json.dumps(
+        {
+            "verdict": "ACCUMULATE_SMALL",
+            "confidence": "low",
+            "headline": "ทยอยสะสม MU ขนาดเล็กพร้อมเฝ้าระวังวัฏจักรหน่วยความจำ",
+            "dip_cause": "ราคาปรับฐานตามกลุ่มเซมิคอนดักเตอร์ ไม่มีข้อมูลข่าว ผู้ใช้ควรตรวจเอง",
+            "value_trap_check": [
+                "ประมาณการกำไร: ไม่มีข้อมูล",
+                "หุ้นวัฏจักร: Forward P/E ต่ำร่วมกับ margin สูงเป็นสัญญาณเตือนช่วงพีคของรอบ",
+            ],
+            "bull_case": ["อุปสงค์ HBM หนุนรายได้ระยะกลาง", "งบดุลและกระแสเงินสดแข็งแรงขึ้นในรอบนี้"],
+            "bear_case": ["หากอุปทาน DRAM/HBM เพิ่มทัน margin อาจหดตัวแรง", "พอร์ตกระจุกตัวในกลุ่ม Technology เกิน 60%"],
+            "key_risks": ["ไม่มีข้อมูลข่าว ผู้ใช้ควรตรวจเอง", "ความเสี่ยงวัฏจักรสินค้าโภคภัณฑ์และ US10Y"],
+            "what_would_change_my_mind": "ถ้า Operating Margin ลดลง 2 ไตรมาสติดจะปรับเป็น WAIT",
+            "dca_sizing_note": "ลดระดับจาก ACCUMULATE เป็น ACCUMULATE_SMALL เพราะกลุ่ม Technology เกิน 60%",
+            "data_quality_flags": ["ไม่มีข้อมูลข่าว ผู้ใช้ควรตรวจเอง"],
+        },
+        ensure_ascii=False,
+    )
+
+    fake_llm = MagicMock()
+    fake_llm.complete.side_effect = [bad_resp, good_resp]
+    st = storage.SmartDCAStore(db_path=tmp_path / "val.db", supabase_url="", supabase_key="", github_token="", gist_id="")
+
+    with patch("smart_dca.cio.make_llm", return_value=fake_llm):
+        res = cio.generate_cio_thai_analysis(
+            info,
+            [],
+            force_refresh=True,
+            store=st,
+            portfolio_sector_weights={"Technology": 75.0, "Energy": 25.0},
+        )
+
+    assert fake_llm.complete.call_count == 2
+    assert res["verdict"] == "ACCUMULATE_SMALL"
+    assert len(res["bear_case"]) >= 2
+    assert res["_meta"]["refresh_reason"].startswith("retry_")
+
+
+def test_batch_validator_caps_accumulate_ratio_at_70_percent(tmp_path: Path) -> None:
+    from smart_dca import cio
+
+    df = _make_ohlcv([100.0] * 40 + list(np.linspace(100.0, 84.0, 40)))
+    items = []
+    for idx, (tkr, sec, peg) in enumerate(
+        [("AAA", "Healthcare", 1.0), ("BBB", "Industrials", 1.2), ("CCC", "Financial Services", 1.5), ("DDD", "Energy", 2.6)]
+    ):
+        m = market_data.compute_dip_metrics(tkr, df, {"company_name": tkr, "sector": sec, "peg_ratio": peg, "headlines": ["News headline"]})
+        assert m is not None
+        m["dip_score"] = 85 - idx * 5
+        m["cio_advice"] = {
+            "schema_version": 4,
+            "verdict": "ACCUMULATE",
+            "confidence": "medium",
+            "headline": f"ทยอยสะสม {tkr}",
+            "dip_cause": "ตลาดย่อ",
+            "value_trap_check": ["ประมาณการกำไร: ไม่มีข้อมูล"],
+            "bull_case": ["ข้อ 1", "ข้อ 2"],
+            "bear_case": ["ข้อ 1", "ข้อ 2"],
+            "key_risks": ["ข้อ 1", "ข้อ 2"],
+            "what_would_change_my_mind": "งบหดตัว",
+            "dca_sizing_note": "แบ่งไม้",
+            "data_quality_flags": [],
+            "_meta": {"fallback": True, "price_at_analysis": m["close"]},
+        }
+        items.append(m)
+
+    st = storage.SmartDCAStore(db_path=tmp_path / "batch.db", supabase_url="", supabase_key="", github_token="", gist_id="")
+    # 4/4 (100%) ACCUMULATE > 70% -> max allowed for n=4 is floor(2.8) = 2 -> must downgrade 2 weakest
+    adjusted = cio.enforce_batch_accumulate_cap(items, {}, store=st)
+    assert adjusted == 2
+    acc_count = sum(1 for x in items if x["cio_advice"]["verdict"] == "ACCUMULATE")
+    assert acc_count / len(items) <= 0.70
+    assert items[3]["cio_advice"]["verdict"] == "ACCUMULATE_SMALL"
+
+
+def test_report_renders_op_income_anomaly_eps_diff_and_tier_refs(tmp_path: Path) -> None:
+    df = _make_ohlcv([120.0] * 40 + list(np.linspace(120.0, 95.0, 40)))
+    m = market_data.compute_dip_metrics(
+        "TSM",
+        df,
+        {
+            "company_name": "TSMC",
+            "sector": "Technology",
+            "currency": "USD",
+            "currency_symbol": "$",
+            "financial_currency": "USD",
+            "financial_currency_symbol": "$",
+            "financial_currency_converted": "TWD→USD",
+            "quarterly_trend": [
+                {
+                    "date": "2025-12-31",
+                    "revenue": 25e9,
+                    "operating_income": 10e9,
+                    "net_income": 22e9,
+                    "op_margin_pct": 40.0,
+                    "net_margin_pct": 88.0,
+                    "anomaly_flag": "Net Margin สูงผิดปกติ (>80% — อาจมีรายการพิเศษ)",
+                }
+            ],
+            "eps_surprises": [
+                {"date": "2025-12-31", "estimate": -0.15, "actual": -0.05, "surprise_pct": None, "surprise_diff": 0.10, "beat": True}
+            ],
+        },
+    )
+    assert m is not None
+    m["cio_advice"] = {
+        "schema_version": 4,
+        "verdict": "ACCUMULATE_SMALL",
+        "confidence": "medium",
+        "headline": "ทยอยสะสม TSM ขนาดเล็ก",
+        "dip_cause": "ตลาดปรับฐาน",
+        "value_trap_check": ["ตรวจพบ Net Margin > 80% ให้ดู Operating Margin แทน"],
+        "bull_case": ["รายได้โตดี", "ครองส่วนแบ่ง Foundry"],
+        "bear_case": ["ความเสี่ยงภูมิรัฐศาสตร์", "วัฏจักร CapEx"],
+        "key_risks": ["ข้อจำกัดส่งออก", "US10Y"],
+        "what_would_change_my_mind": "งบหดตัว 2 ไตรมาสติด",
+        "dca_sizing_note": "แบ่งไม้ตาม ATR",
+        "data_quality_flags": ["แปลงงบ TWD→USD"],
+        "_meta": {"price_at_analysis": 80.0, "as_of": "2026-11-30", "cached": False},
+    }
+    with patch.object(report, "ROOT_DIR", tmp_path):
+        out = report.generate_html_report([m], {}, {}, None)
+    html = out.read_text(encoding="utf-8")
+    assert "แปลง TWD→USD" in html
+    assert "กำไรดำเนินงาน" in html
+    assert "Net Margin สูงผิดปกติ" in html
+    assert "+$0.10/หุ้น" in html
+    assert "ACCUMULATE_SMALL" in html
+    assert "ราคา ณ ตอนวิเคราะห์: $80.00" in html
+    assert "ราคาขยับ" in html
+    assert "ข้อสังเกตคุณภาพข้อมูล" in html
+

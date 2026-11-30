@@ -286,7 +286,7 @@ class SmartDCAStore:
                 for r in rows:
                     tkr = str(r.get("ticker") or "").upper().strip()
                     payload = r.get("payload")
-                    if not tkr or not isinstance(payload, dict) or not payload.get("verdict_headline"):
+                    if not tkr or not isinstance(payload, dict) or not (payload.get("headline") or payload.get("verdict_headline")):
                         continue
                     price = r.get("price_at_analysis")
                     ts = self._iso_to_epoch(r.get("updated_at"))
@@ -697,7 +697,7 @@ class SmartDCAStore:
 
         try:
             parsed = json.loads(payload_raw)
-            if isinstance(parsed, dict) and parsed.get("verdict_headline"):
+            if isinstance(parsed, dict) and (parsed.get("headline") or parsed.get("verdict_headline")):
                 parsed.setdefault("_meta", {})
                 parsed["_meta"].update(
                     {

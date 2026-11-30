@@ -47,15 +47,149 @@ def _fmt_compact_money(val: float | None, cur: str) -> str:
     return f"{sign}{cur}{abs_v:,.0f}"
 
 
-def _format_cio_meta_badge(cio: dict[str, Any]) -> str:
+def _format_cio_meta_badge(cio: dict[str, Any], current_price: float, cur: str) -> str:
     meta = cio.get("_meta") or {}
-    if not meta:
+    parts: list[str] = []
+    p_at = meta.get("price_at_analysis")
+    as_of = meta.get("as_of")
+    if p_at is not None and float(p_at) > 0:
+        p_at_f = float(p_at)
+        as_of_s = f" ({_esc(as_of)})" if as_of else ""
+        parts.append(f'<span class="cio-price-pill">ราคา ณ ตอนวิเคราะห์: {cur}{p_at_f:.2f}{as_of_s}</span>')
+        if current_price > 0:
+            drift_pct = ((current_price - p_at_f) / p_at_f) * 100.0
+            if abs(drift_pct) >= 3.0:
+                parts.append(
+                    f'<span class="badge-warn" title="ราคาปัจจุบันเปลี่ยนจากราคาตอน AI วิเคราะห์">⚠️ ราคาขยับ {drift_pct:+.1f}%</span>'
+                )
+    if meta:
+        if meta.get("cached"):
+            age_h = meta.get("age_hours", 0.0)
+            age_txt = f"{age_h:.1f} ชม. ที่แล้ว" if age_h < 24 else f"{age_h / 24.0:.1f} วัน ที่แล้ว"
+            parts.append(f'<span class="cio-meta-pill">อัปเดต {age_txt} · รีเฟรชเมื่อครบ 7 วันหรือราคาขยับ ±8%</span>')
+        elif meta.get("fallback"):
+            parts.append('<span class="cio-meta-pill">โหมดกฎเกณฑ์อัตโนมัติ (Offline Audit)</span>')
+        else:
+            parts.append('<span class="cio-meta-pill fresh">✨ วิเคราะห์ใหม่ล่าสุด</span>')
+    return " ".join(parts)
+
+
+def _format_verdict_pill(verdict: str | None) -> str:
+    v = str(verdict or "").upper().strip()
+    mapping = {
+        "ACCUMULATE": ("verdict-accumulate", "ACCUMULATE · ทยอยสะสม"),
+        "ACCUMULATE_SMALL": ("verdict-small", "ACCUMULATE_SMALL · สะสมขนาดเล็ก"),
+        "WAIT": ("verdict-wait", "WAIT · รอดูจังหวะ"),
+        "AVOID": ("verdict-avoid", "AVOID · ชะลอ/หลีกเลี่ยง"),
+    }
+    if v not in mapping:
         return ""
-    if meta.get("cached"):
-        age_h = meta.get("age_hours", 0.0)
-        age_txt = f"{age_h:.1f} ชม. ที่แล้ว" if age_h < 24 else f"{age_h / 24.0:.1f} วัน ที่แล้ว"
-        return f'<span class="cio-meta-pill">อัปเดต {age_txt} · รีเฟรชเมื่อครบ 7 วันหรือราคาขยับ ±8%</span>'
-    return '<span class="cio-meta-pill fresh">✨ วิเคราะห์ใหม่ล่าสุด</span>'
+    cls, lbl = mapping[v]
+    return f'<span class="verdict-pill {cls}">{lbl}</span>'
+
+
+def _format_confidence_pill(confidence: str | None) -> str:
+    c = str(confidence or "").lower().strip()
+    labels = {"high": "ความมั่นใจ: สูง (high)", "medium": "ความมั่นใจ: ปานกลาง (medium)", "low": "ความมั่นใจ: ต่ำ (low)"}
+    if c not in labels:
+        return ""
+    return f'<span class="conf-pill conf-{c}">{labels[c]}</span>'
+
+
+def _render_ul_items(items: Any) -> str:
+    if not isinstance(items, list) or not items:
+        return "<p class='muted'>ไม่มีข้อมูล</p>"
+    lis = "".join(f"<li>{_esc(x)}</li>" for x in items if str(x).strip())
+    return f'<ul class="cio-list">{lis}</ul>' if lis else "<p class='muted'>ไม่มีข้อมูล</p>"
+
+
+def _render_cio_body(cio: dict[str, Any], q_score: int) -> str:
+    """Render v4 skeptical auditor CIO body, with graceful fallback for legacy v3 cached entries."""
+    is_v4 = bool(cio.get("verdict") or cio.get("bull_case") or cio.get("bear_case"))
+    if not is_v4:
+        bear_case_txt = cio.get("bear_case_and_exit_trigger")
+        bear_case_html = (
+            f"""
+                    <div class="cio-item cio-bear-item">
+                        <strong>🐻 มุมมองแย้ง (Bear Case) &amp; เงื่อนไขหยุดออม / แบ่งขาย (Trim)</strong>
+                        <p>{_esc(bear_case_txt)}</p>
+                    </div>"""
+            if bear_case_txt
+            else ""
+        )
+        return f"""
+                <div class="cio-headline">{_esc(cio.get('verdict_headline', ''))}</div>
+                <div class="cio-grid">
+                    <div class="cio-item">
+                        <strong>🔍 คุณภาพ (Quality {q_score}) — Dip หรือ Value Trap?</strong>
+                        <p>{_esc(cio.get('dip_vs_trap_analysis', ''))}</p>
+                    </div>
+                    <div class="cio-item">
+                        <strong>💎 มูลค่าเทียบกลุ่ม &amp; เป้า Wall Street</strong>
+                        <p>{_esc(cio.get('valuation_and_upside', ''))}</p>
+                    </div>
+                    <div class="cio-item">
+                        <strong>🎯 แผน Core DCA + บันได ATR 3 ไม้</strong>
+                        <p>{_esc(cio.get('actionable_dca_playbook', ''))}</p>
+                    </div>
+                    <div class="cio-item">
+                        <strong>⚠️ ความเสี่ยงที่ต้องจับตา</strong>
+                        <p>{_esc(cio.get('key_risk_to_watch', ''))}</p>
+                    </div>
+                    {bear_case_html}
+                </div>"""
+
+    headline = _esc(cio.get("headline") or cio.get("verdict_headline", ""))
+    dip_cause = _esc(cio.get("dip_cause") or "ไม่มีข้อมูล")
+    vt_html = _render_ul_items(cio.get("value_trap_check"))
+    bull_html = _render_ul_items(cio.get("bull_case"))
+    bear_html = _render_ul_items(cio.get("bear_case"))
+    risks_html = _render_ul_items(cio.get("key_risks"))
+    change_mind = _esc(cio.get("what_would_change_my_mind") or "ไม่มีข้อมูล")
+    sizing_note = _esc(cio.get("dca_sizing_note") or "ไม่มีข้อมูล")
+    dq_flags = [str(f).strip() for f in (cio.get("data_quality_flags") or []) if str(f).strip()]
+    dq_html = ""
+    if dq_flags:
+        pills = "".join(f'<span class="dq-pill">⚠️ {_esc(f)}</span>' for f in dq_flags)
+        dq_html = f'<div class="cio-dq-bar"><strong class="dq-label">ข้อสังเกตคุณภาพข้อมูล:</strong> {pills}</div>'
+
+    return f"""
+                <div class="cio-headline">{headline}</div>
+                <div class="cio-grid">
+                    <div class="cio-item">
+                        <strong>📉 สาเหตุการปรับตัวของราคา (Dip Cause)</strong>
+                        <p>{dip_cause}</p>
+                    </div>
+                    <div class="cio-item">
+                        <strong>🔎 Checklist: Dip หรือ Value Trap? (Quality {q_score}/100)</strong>
+                        {vt_html}
+                    </div>
+                </div>
+                <div class="cio-versus-grid">
+                    <div class="cio-item cio-bull-item">
+                        <strong>🐂 มุมมองสนับสนุน (Bull Case)</strong>
+                        {bull_html}
+                    </div>
+                    <div class="cio-item cio-bear-item">
+                        <strong>🐻 ข้อโต้แย้งและความเสี่ยงสมมติฐาน (Bear Case)</strong>
+                        {bear_html}
+                    </div>
+                </div>
+                <div class="cio-grid" style="margin-top:12px;">
+                    <div class="cio-item">
+                        <strong>⚠️ ความเสี่ยงสำคัญ (Key Risks)</strong>
+                        {risks_html}
+                    </div>
+                    <div class="cio-item">
+                        <strong>🔄 เงื่อนไขที่จะทำให้เปลี่ยนใจ (What Would Change My Mind)</strong>
+                        <p>{change_mind}</p>
+                    </div>
+                    <div class="cio-item cio-full-item">
+                        <strong>🎯 หมายเหตุการจัดขนาดไม้ DCA &amp; มหภาค</strong>
+                        <p>{sizing_note}</p>
+                    </div>
+                </div>
+                {dq_html}"""
 
 
 def generate_html_report(
@@ -155,21 +289,44 @@ def generate_html_report(
         eps_badge_str = f"Beat {eps_beats}/{len(eps_list)} ไตรมาส" if eps_list else "N/A"
 
         q_trend = info.get("quarterly_trend") or []
+        fin_cur = _esc(info.get("financial_currency_symbol") or cur)
+        fin_conv = info.get("financial_currency_converted")
+        fin_cur_code = _esc(info.get("financial_currency") or cur_code)
+        fin_title_suffix = (
+            f" · แปลง {_esc(fin_conv)}"
+            if fin_conv
+            else (f" · หน่วย {fin_cur_code}" if fin_cur_code != _esc(cur_code) else "")
+        )
         q_rows_html = ""
         for q in q_trend:
-            m_str = f"{q['net_margin_pct']:.1f}%" if q.get("net_margin_pct") is not None else "N/A"
+            op_m_str = f"{q['op_margin_pct']:.1f}%" if q.get("op_margin_pct") is not None else "N/A"
+            net_m_str = f"{q['net_margin_pct']:.1f}%" if q.get("net_margin_pct") is not None else "N/A"
+            anom = q.get("anomaly_flag")
+            anom_html = f'<div class="cell-anom" title="{_esc(anom)}">⚠️ {_esc(anom)}</div>' if anom else ""
+            op_inc = q.get("operating_income")
+            op_cls = "green" if (op_inc or 0) > 0 else ("red" if op_inc is not None and op_inc < 0 else "")
+            ni_val = q.get("net_income")
+            ni_cls = "green" if (ni_val or 0) > 0 else ("red" if ni_val is not None and ni_val < 0 else "")
             q_rows_html += f"""
             <tr>
                 <td>{_esc(q.get('date'))}</td>
-                <td>{_fmt_compact_money(q.get('revenue'), cur)}</td>
-                <td class="{'green' if (q.get('net_income') or 0) > 0 else 'red'}">{_fmt_compact_money(q.get('net_income'), cur)}</td>
-                <td>{m_str}</td>
+                <td>{_fmt_compact_money(q.get('revenue'), fin_cur)}</td>
+                <td class="{op_cls}">{_fmt_compact_money(op_inc, fin_cur)}</td>
+                <td class="{ni_cls}">{_fmt_compact_money(ni_val, fin_cur)}{anom_html}</td>
+                <td>{op_m_str} / {net_m_str}</td>
             </tr>
             """
         eps_rows_html = ""
         for e in eps_list:
             b_txt = '<span class="green">✅ Beat</span>' if e.get("beat") else '<span class="red">❌ Miss</span>'
-            s_txt = f"{e['surprise_pct']:+.1f}%" if e.get("surprise_pct") is not None else "N/A"
+            if e.get("surprise_pct") is not None:
+                s_txt = f"{e['surprise_pct']:+.1f}%"
+            elif e.get("surprise_diff") is not None:
+                diff_v = float(e["surprise_diff"])
+                sign_d = "+" if diff_v >= 0 else "-"
+                s_txt = f"{sign_d}{cur}{abs(diff_v):.2f}/หุ้น"
+            else:
+                s_txt = "N/A"
             eps_rows_html += f"""
             <tr>
                 <td>{_esc(e.get('date'))}</td>
@@ -182,22 +339,23 @@ def generate_html_report(
         if q_rows_html or eps_rows_html:
             q_part = f"""
                 <div class="sub-panel">
-                    <div class="sub-panel-title">📊 งบย้อนหลัง 4 ไตรมาส (Revenue &amp; Net Income)</div>
-                    <table><thead><tr><th>งวด</th><th>รายได้</th><th>กำไรสุทธิ</th><th>Margin</th></tr></thead><tbody>{q_rows_html}</tbody></table>
+                    <div class="sub-panel-title">📊 งบย้อนหลัง 4 ไตรมาส (Revenue · Operating Income · Net Income{fin_title_suffix})</div>
+                    <table><thead><tr><th>งวด</th><th>รายได้</th><th>กำไรดำเนินงาน</th><th>กำไรสุทธิ</th><th>Op / Net Margin</th></tr></thead><tbody>{q_rows_html}</tbody></table>
                 </div>
             """ if q_rows_html else ""
             e_part = f"""
                 <div class="sub-panel">
-                    <div class="sub-panel-title">🎯 ประวัติ EPS Beat/Miss ({eps_badge_str})</div>
+                    <div class="sub-panel-title">🎯 ประวัติ EPS Beat/Miss — Adjusted/Consensus ({eps_badge_str})</div>
                     <table><thead><tr><th>งวด</th><th>คาดการณ์</th><th>ทำได้จริง</th><th>ผลลัพธ์</th></tr></thead><tbody>{eps_rows_html}</tbody></table>
                 </div>
             """ if eps_rows_html else ""
             quarterly_section = f'<div class="two-col collapsible-section">{q_part}{e_part}</div>'
 
+        cyc_badge_html = '<span class="badge-warn" title="หุ้นวัฏจักร: P/E ต่ำร่วมกับ Margin สูงอาจเป็นจุดพีคของรอบ">🔄 วัฏจักร</span>' if info.get("is_cyclical") else ""
         screener_rows_html.append(f"""
         <tr class="screener-row" data-ticker="{tkr}" data-name="{comp_esc.lower()}" data-score="{is_high_score}" data-hit="{is_hit}" data-peg="{is_peg_value}" data-quality="{is_high_quality}" onclick="openStockDeepDive('{tkr}')" title="คลิกเพื่อดูกราฟและแผนช้อนซื้อของ {tkr}">
             <td>
-                <div class="cell-ticker">{tkr} {q_badge_html} {earnings_badge_html}</div>
+                <div class="cell-ticker">{tkr} {q_badge_html} {cyc_badge_html} {earnings_badge_html}</div>
                 <div class="cell-sub">{comp_short_esc}</div>
             </td>
             <td data-val="{info['close']}">
@@ -289,17 +447,13 @@ def generate_html_report(
             "target_mean": round(info["target_mean"], 2) if info["target_mean"] else None,
         })
 
-        cio_meta_badge = _format_cio_meta_badge(cio)
-        bear_case_txt = cio.get("bear_case_and_exit_trigger")
-        bear_case_html = (
-            f"""
-                    <div class="cio-item cio-bear-item">
-                        <strong>🐻 มุมมองแย้ง (Bear Case) &amp; เงื่อนไขหยุดออม / แบ่งขาย (Trim)</strong>
-                        <p>{_esc(bear_case_txt)}</p>
-                    </div>"""
-            if bear_case_txt
-            else ""
-        )
+        cio_meta_badge = _format_cio_meta_badge(cio, float(info.get("close") or 0.0), cur)
+        cio_verdict_pill = _format_verdict_pill(cio.get("verdict"))
+        cio_conf_pill = _format_confidence_pill(cio.get("confidence"))
+        cio_body_html = _render_cio_body(cio, q_score)
+        tier1_ref_esc = _esc(info.get("tier1_ref") or f"ATR-scaled ({cur}{info['tier1_price']:.2f})")
+        tier2_ref_esc = _esc(info.get("tier2_ref") or f"ATR-scaled ({cur}{info['tier2_price']:.2f})")
+        tier3_ref_esc = _esc(info.get("tier3_ref") or f"ATR-scaled ({cur}{info['tier3_price']:.2f})")
         r40_str = f"{info['rule_of_40']:.1f}%" if info.get("rule_of_40") is not None else "N/A"
         pe_sec_str = (
             f"({info['pe_vs_sector']:.2f}x กลุ่ม)"
@@ -341,35 +495,21 @@ def generate_html_report(
                     <span class="{hit_class}">{hit_label_esc}</span>
                     {stab_badge_html}
                     {q_badge_html}
+                    {cyc_badge_html}
                     {earnings_badge_html}
                 </div>
             </div>
 
             <div class="cio-box">
                 <div class="cio-header-row">
-                    <span class="cio-title">บทวิเคราะห์ AI Chief Investment Officer (Critical &amp; Unbiased)</span>
-                    {cio_meta_badge}
+                    <div class="cio-header-left">
+                        <span class="cio-title">บทวิเคราะห์ AI Chief Investment Officer (ผู้ตรวจสอบสมมติฐาน)</span>
+                        {cio_verdict_pill}
+                        {cio_conf_pill}
+                    </div>
+                    <div class="cio-header-right">{cio_meta_badge}</div>
                 </div>
-                <div class="cio-headline">{_esc(cio.get('verdict_headline', ''))}</div>
-                <div class="cio-grid">
-                    <div class="cio-item">
-                        <strong>🔍 คุณภาพ (Quality {q_score}) — Dip หรือ Value Trap?</strong>
-                        <p>{_esc(cio.get('dip_vs_trap_analysis', ''))}</p>
-                    </div>
-                    <div class="cio-item">
-                        <strong>💎 มูลค่าเทียบกลุ่ม &amp; เป้า Wall Street</strong>
-                        <p>{_esc(cio.get('valuation_and_upside', ''))}</p>
-                    </div>
-                    <div class="cio-item">
-                        <strong>🎯 แผน Core DCA + บันได ATR 3 ไม้</strong>
-                        <p>{_esc(cio.get('actionable_dca_playbook', ''))}</p>
-                    </div>
-                    <div class="cio-item">
-                        <strong>⚠️ ความเสี่ยงที่ต้องจับตา</strong>
-                        <p>{_esc(cio.get('key_risk_to_watch', ''))}</p>
-                    </div>
-                    {bear_case_html}
-                </div>
+                {cio_body_html}
             </div>
 
             <div class="metrics-grid">
@@ -420,21 +560,21 @@ def generate_html_report(
                             <td class="green"><strong>{cur}{info['tier1_price']:.2f}</strong></td>
                             <td>{info['tier1_disc']:.1f}%</td>
                             <td><strong>{splits['t1']*100:.0f}%</strong></td>
-                            <td>Volume Node ({cur}{info['vp_node_1']:.2f}) / Fib 38.2% ({cur}{info['fib_382']:.2f})</td>
+                            <td>{tier1_ref_esc}</td>
                         </tr>
                         <tr>
                             <td><strong class="t2">ไม้ที่ 2: โซนคุณค่าหลัก (ATR-Scaled)</strong></td>
                             <td class="green"><strong>{cur}{info['tier2_price']:.2f}</strong></td>
                             <td>{info['tier2_disc']:.1f}%</td>
                             <td><strong>{splits['t2']*100:.0f}%</strong></td>
-                            <td>EMA 200 ({cur}{info['ema200']:.2f}) / Fib 50% ({cur}{info['fib_500']:.2f})</td>
+                            <td>{tier2_ref_esc}</td>
                         </tr>
                         <tr>
                             <td><strong class="t3">ไม้ที่ 3: โซนลดราคาพิเศษ (Reserve)</strong></td>
                             <td class="amber"><strong>{cur}{info['tier3_price']:.2f}</strong></td>
                             <td>{info['tier3_disc']:.1f}%</td>
                             <td><strong>{splits['t3']*100:.0f}%</strong></td>
-                            <td>Fib 61.8% ({cur}{info['fib_618']:.2f}) / ใกล้ Low 1 ปี ({cur}{info['low_52w']:.2f})</td>
+                            <td>{tier3_ref_esc}</td>
                         </tr>
                     </tbody>
                 </table>
@@ -451,17 +591,20 @@ def generate_html_report(
     for rank, r in enumerate(results_sorted[:3], 1):
         rtkr = _esc(r["ticker"])
         rcur = _esc(r.get("currency_symbol") or "$")
-        cio_h = _esc((r.get("cio_advice") or {}).get("verdict_headline", ""))
+        r_cio = r.get("cio_advice") or {}
+        cio_h = _esc(r_cio.get("headline") or r_cio.get("verdict_headline", ""))
+        cio_vp = _format_verdict_pill(r_cio.get("verdict"))
         fpe_s = f"{r['forward_pe']:.1f}x" if r["forward_pe"] else "N/A"
         peg_s = f"{r['peg_ratio']:.2f}" if r["peg_ratio"] else "N/A"
         up_s = f"{r['wall_st_upside']:+.1f}%" if r["wall_st_upside"] is not None else "N/A"
         top3_cards_html += f"""
         <div class="top3-card" onclick="openStockDeepDive('{rtkr}')">
           <div class="top3-head">
-            <div style="display:flex;align-items:center;gap:8px;">
+            <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
               <span class="rank-badge">#{rank}</span>
               <strong style="font-size:20px;color:#fff;">{rtkr}</strong>
               <span class="top3-price">{rcur}{r['close']:.2f}</span>
+              {cio_vp}
             </div>
             <span class="score-pill score-high">{r['dip_score']}/100</span>
           </div>
@@ -469,7 +612,7 @@ def generate_html_report(
             <span>{r['drawdown_pct']:.1f}% จาก High</span> &middot;
             <span>Fwd P/E {fpe_s}</span> &middot;
             <span>PEG {peg_s}</span> &middot;
-            <span class="green">Upside {up_s}</span>
+            <span class="muted">เป้า WS {up_s}</span>
           </div>
           <div class="top3-verdict">{cio_h}</div>
           <div class="top3-foot">
@@ -504,16 +647,24 @@ def generate_html_report(
             if macro.get("sp500_dist_ema200_pct") is not None
             else ""
         )
+        fed_path_esc = _esc(macro.get("fed_path") or "")
+        fed_pill = (
+            f'<span class="m-pill" title="{fed_path_esc}"><small>US3M</small> <strong>{macro["us3m"]:.2f}%</strong></span>'
+            if macro.get("us3m") is not None
+            else ""
+        )
+        fed_line = f' · {fed_path_esc}' if fed_path_esc else ""
         macro_bar_html = f"""
     <div class="pulse-card macro-strip" style="border-left-color:{r_color};">
       <div class="macro-main">
         <span class="pulse-kicker">Macro Radar</span>
         <span class="macro-regime" style="color:{r_color};">{r_label}</span>
-        <span class="macro-advice">{r_advice}</span>
+        <span class="macro-advice">{r_advice}{fed_line}</span>
       </div>
       <div class="macro-pills">
         <span class="m-pill"><small>VIX</small> <strong style="color:{vix_color};">{vix_val}{vix_chg}</strong></span>
         <span class="m-pill"><small>US10Y</small> <strong class="amber">{y10_val}</strong></span>
+        {fed_pill}
         <span class="m-pill"><small>S&amp;P500</small> <strong class="cyan">{sp_val}{sp_dist}</strong></span>
       </div>
     </div>
@@ -691,7 +842,7 @@ def generate_html_report(
 
     <div class="section-head">
       <div>
-        <div class="section-title">Top 3 หุ้นน่าช้อนสะสมที่สุดวันนี้</div>
+        <div class="section-title">Top 3 อันดับคะแนน Smart DCA สูงสุดวันนี้</div>
         <div class="section-sub">แตะโซนซื้อแล้ว {hit_count} ตัว &middot; คะแนน 80+ จำนวน {high_score_count} ตัว (คลิกการ์ดเพื่อดูกราฟและแผนซื้อ)</div>
       </div>
       <button class="btn-ghost" onclick="switchMainTab('calculator')">คำนวณแบ่งเงินออม →</button>

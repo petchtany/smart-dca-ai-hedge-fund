@@ -189,14 +189,14 @@ def fetch_fx_timing_zone(force_refresh: bool = False, store: SmartDCAStore | Non
 
 
 def fetch_macro_radar(force_refresh: bool = False, store: SmartDCAStore | None = None) -> dict[str, Any]:
-    """Fetch global macro indicators (^VIX, ^TNX 10Y yield, ^GSPC vs EMA200) via crumb-free chart API."""
+    """Fetch global macro indicators (^VIX, ^TNX 10Y yield, ^IRX 3M T-bill/Fed proxy, ^GSPC vs EMA200)."""
     st = store or get_store()
     if not force_refresh:
         cached = st.get_price_analysis("__MACRO_RADAR__")
-        if cached is not None:
+        if cached is not None and "fed_path" in cached:
             return cached
 
-    frames = _batch_download_ohlcv(["^VIX", "^TNX", "^GSPC"], period="1y")
+    frames = _batch_download_ohlcv(["^VIX", "^TNX", "^IRX", "^GSPC"], period="1y")
 
     vix = None
     vix_chg = None
@@ -209,8 +209,33 @@ def fetch_macro_radar(force_refresh: bool = False, store: SmartDCAStore | None =
                 vix_chg = round(((vix - prev) / prev) * 100.0, 1)
 
     us10y = None
+    us10y_3m_chg_bps = None
     if "^TNX" in frames and not frames["^TNX"].empty:
-        us10y = round(float(frames["^TNX"]["Close"].iloc[-1]), 2)
+        tdf = frames["^TNX"]
+        us10y = round(float(tdf["Close"].iloc[-1]), 2)
+        if len(tdf) >= 63:
+            prev_3m = float(tdf["Close"].iloc[-63])
+            us10y_3m_chg_bps = int(round((us10y - prev_3m) * 100.0))
+
+    us3m = None
+    if "^IRX" in frames and not frames["^IRX"].empty:
+        us3m = round(float(frames["^IRX"]["Close"].iloc[-1]), 2)
+
+    curve_10y3m = round(us10y - us3m, 2) if (us10y is not None and us3m is not None) else None
+    if us3m is not None and us10y is not None:
+        chg_txt = f", บอนด์ 10 ปีเปลี่ยน {us10y_3m_chg_bps:+d} bps ใน 3 เดือน" if us10y_3m_chg_bps is not None else ""
+        if us3m >= 4.25 and (us10y_3m_chg_bps or 0) >= 20:
+            fed_path = f"ดอกเบี้ยสูงและยีลด์ยังขยับขึ้น (3M {us3m:.2f}%, 10Y {us10y:.2f}%{chg_txt}) — กดดันหุ้น Growth/P/E สูง"
+        elif us3m >= 4.0:
+            fed_path = f"คงดอกเบี้ยระดับสูง / Higher-for-Longer (3M {us3m:.2f}%, 10Y {us10y:.2f}%, Spread {curve_10y3m:+.2f}%{chg_txt})"
+        elif (us10y_3m_chg_bps or 0) <= -30:
+            fed_path = f"ดอกเบี้ยและยีลด์มีแนวโน้มผ่อนคลาย (3M {us3m:.2f}%, 10Y {us10y:.2f}%{chg_txt})"
+        else:
+            fed_path = f"ดอกเบี้ยระดับปานกลาง (3M {us3m:.2f}%, 10Y {us10y:.2f}%, Spread {curve_10y3m:+.2f}%{chg_txt})"
+    elif us10y is not None:
+        fed_path = f"US 10Y Yield อยู่ที่ {us10y:.2f}% (ไม่มีข้อมูล 3M T-bill เพิ่มเติม)"
+    else:
+        fed_path = "ไม่มีข้อมูลทิศทางดอกเบี้ย Fed ล่าสุด"
 
     sp500 = None
     sp500_ema200 = None
@@ -230,29 +255,33 @@ def fetch_macro_radar(force_refresh: bool = False, store: SmartDCAStore | None =
     # Classify Market Regime for Smart DCA
     if (vix is not None and vix >= 25.0) or (sp500_dist_ema200 is not None and sp500_dist_ema200 <= -3.0):
         regime = "EXTREME_FEAR"
-        regime_label = "🔥 ตลาดกลัวหนัก (Fear / Panic)"
-        regime_advice = "จังหวะทองของสาย Smart DCA! เพิ่มงบช้อนหุ้นคุณภาพดีที่ลงมาชนแนวรับ"
+        regime_label = "ตลาดผันผวนสูง (Fear / Stress)"
+        regime_advice = "ความกลัวในตลาดสูง — ทยอยเพิ่มสัดส่วนเฉพาะหุ้นคุณภาพแกร่งที่พื้นฐานไม่เปลี่ยน"
         regime_color = "#22c55e"
     elif (vix is not None and vix >= 18.0) or (sp500_dist_ema200 is not None and sp500_dist_ema200 <= 1.5):
         regime = "CAUTIOUS_DIP"
-        regime_label = "🎯 ตลาดเริ่มย่อ (Cautious Dip)"
-        regime_advice = "ทยอยสะสมตามบันได ไม้ 1–2 เน้นหุ้นที่ Dip Score สูงและงบโตแกร่ง"
+        regime_label = "ตลาดเริ่มย่อ (Cautious Dip)"
+        regime_advice = "ทยอยสะสมตามบันได ไม้ 1–2 เน้นหุ้นที่พื้นฐานแกร่งและราคาเริ่มตั้งฐาน"
         regime_color = "#38bdf8"
     elif (vix is not None and vix < 14.0) and (sp500_dist_ema200 is not None and sp500_dist_ema200 >= 10.0):
         regime = "GREED_OVERHEATED"
-        regime_label = "⚠️ ตลาดร้อนแรง (Greed / Overheated)"
-        regime_advice = "อย่ารีบไล่ราคา ออมตามวินัยขั้นต่ำและเก็บเงินสดสำรองไว้รอจังหวะย่อ"
+        regime_label = "ตลาดร้อนแรง (Greed / Overheated)"
+        regime_advice = "ระวังการไล่ราคา ออมตามวินัยขั้นต่ำและเก็บเงินสดสำรองไว้รอจังหวะย่อ"
         regime_color = "#f59e0b"
     else:
         regime = "NEUTRAL"
-        regime_label = "⚖️ ตลาดปกติ (Neutral)"
-        regime_advice = "ออม DCA ตามแผนปกติ และตั้ง Limit Order ดักรับตามแนวรับแต่ละตัว"
+        regime_label = "ตลาดปกติ (Neutral)"
+        regime_advice = "ออม Core DCA ตามแผนปกติ และตั้ง Limit Order ดักรับตามแนวรับ ATR"
         regime_color = "#60a5fa"
 
     macro = {
         "vix": vix,
         "vix_chg_pct": vix_chg,
         "us10y": us10y,
+        "us3m": us3m,
+        "yield_curve_10y3m": curve_10y3m,
+        "us10y_3m_chg_bps": us10y_3m_chg_bps,
+        "fed_path": fed_path,
         "sp500": sp500,
         "sp500_ema200": sp500_ema200,
         "sp500_dist_ema200_pct": sp500_dist_ema200,
@@ -400,8 +429,66 @@ def _extract_next_earnings_date(t: yf.Ticker, info: dict[str, Any]) -> tuple[str
     return None, None
 
 
-def _extract_quarterly_trend_and_dilution(t: yf.Ticker) -> tuple[list[dict[str, Any]], float | None]:
-    """Extract last 4 quarters Revenue/Net Income/Margin AND share count change % (buyback vs SBC dilution)."""
+CYCLICAL_SECTORS = {"Energy", "Basic Materials", "Industrials", "Consumer Cyclical"}
+CYCLICAL_INDUSTRY_KEYWORDS = (
+    "memory", "semiconductor equipment", "oil", "gas", "petro", "steel", "aluminum",
+    "copper", "mining", "chemical", "shipping", "marine", "airline", "auto manufacturer",
+    "commodity", "paper", "lumber",
+)
+CYCLICAL_TICKERS = {
+    "MU", "WDC", "STX", "SKM", "PTT.BK", "PTTEP.BK", "TOP.BK", "PTTGC.BK", "IVL.BK",
+    "XOM", "CVX", "COP", "SLB", "TSLA", "F", "GM", "CAT", "DE", "FCX", "NUE",
+}
+
+
+def detect_is_cyclical(ticker: str, sector: str | None = None, industry: str | None = None) -> bool:
+    """Detect cyclical businesses (memory, commodities, energy, autos, materials) where peak margins & low P/E warn of cycle top."""
+    tkr = ticker.upper().strip()
+    if tkr in CYCLICAL_TICKERS:
+        return True
+    if sector and sector.strip() in CYCLICAL_SECTORS:
+        return True
+    ind = (industry or "").lower()
+    return any(kw in ind for kw in CYCLICAL_INDUSTRY_KEYWORDS)
+
+
+def _fetch_google_news_rss(ticker: str, company_name: str | None = None, limit: int = 8) -> list[str]:
+    """Crumb-free fallback fetching recent news headlines via Google News RSS (stdlib XML parser)."""
+    import xml.etree.ElementTree as ET
+
+    try:
+        import requests
+
+        clean_tkr = ticker.split(".")[0].strip()
+        query = f"{clean_tkr} stock" if not company_name or company_name == ticker else f"{clean_tkr} {company_name.split()[0]} stock"
+        url = f"https://news.google.com/rss/search?q={quote(query)}&hl=en-US&gl=US&ceid=US:en"
+        resp = requests.get(
+            url,
+            headers={"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"},
+            timeout=5,
+        )
+        if resp.status_code != 200 or not resp.text:
+            return []
+        root = ET.fromstring(resp.text)
+        titles: list[str] = []
+        for item in root.findall(".//item")[:limit]:
+            title_el = item.find("title")
+            pub_el = item.find("pubDate")
+            if title_el is not None and title_el.text:
+                t_str = title_el.text.strip()
+                pub_s = f" [{pub_el.text.strip()[:16]}]" if (pub_el is not None and pub_el.text) else ""
+                titles.append(f"{t_str}{pub_s}")
+        return titles
+    except Exception as exc:
+        logger.debug("Google News RSS fallback failed for %s: %s", ticker, exc)
+        return []
+
+
+def _extract_quarterly_trend_and_dilution(
+    t: yf.Ticker,
+    fx_multiplier: float = 1.0,
+) -> tuple[list[dict[str, Any]], float | None]:
+    """Extract last 4 quarters Revenue, Operating Income, Net Income, Margins, anomaly flags, and share count change %."""
     rows: list[dict[str, Any]] = []
     dilution_pct: float | None = None
     try:
@@ -413,6 +500,12 @@ def _extract_quarterly_trend_and_dilution(t: yf.Ticker) -> tuple[list[dict[str, 
         for key in ("Total Revenue", "Operating Revenue", "Revenue"):
             if key in stmt.index:
                 rev_row = stmt.loc[key]
+                break
+
+        op_row = None
+        for key in ("Operating Income", "Total Operating Income As Reported", "EBIT"):
+            if key in stmt.index:
+                op_row = stmt.loc[key]
                 break
 
         ni_row = None
@@ -429,20 +522,46 @@ def _extract_quarterly_trend_and_dilution(t: yf.Ticker) -> tuple[list[dict[str, 
 
         cols = list(stmt.columns)[:4]
         share_vals: list[float] = []
+        mult = fx_multiplier if (fx_multiplier and fx_multiplier > 0) else 1.0
         for col in reversed(cols):  # oldest -> newest
             q_label = col.strftime("%Y-%m-%d") if hasattr(col, "strftime") else str(col)[:10]
-            rev = _clean_num(rev_row[col]) if rev_row is not None and col in rev_row.index else None
-            ni = _clean_num(ni_row[col]) if ni_row is not None and col in ni_row.index else None
-            margin = round((ni / rev) * 100.0, 1) if (rev and rev > 0 and ni is not None) else None
-            if rev is not None or ni is not None:
-                rows.append({"date": q_label, "revenue": rev, "net_income": ni, "net_margin_pct": margin})
+            rev_raw = _clean_num(rev_row[col]) if rev_row is not None and col in rev_row.index else None
+            op_raw = _clean_num(op_row[col]) if op_row is not None and col in op_row.index else None
+            ni_raw = _clean_num(ni_row[col]) if ni_row is not None and col in ni_row.index else None
+
+            rev = rev_raw * mult if rev_raw is not None else None
+            op_inc = op_raw * mult if op_raw is not None else None
+            ni = ni_raw * mult if ni_raw is not None else None
+
+            op_margin = round((op_inc / rev) * 100.0, 1) if (rev and rev > 0 and op_inc is not None) else None
+            net_margin = round((ni / rev) * 100.0, 1) if (rev and rev > 0 and ni is not None) else None
+
+            anomaly_flag: str | None = None
+            if net_margin is not None and net_margin > 80.0:
+                anomaly_flag = f"Net Margin สูงผิดปกติ ({net_margin:.1f}%) — อาจมีกำไรพิเศษ ควรดู Operating Income/FCF แทน"
+            elif net_margin is not None and net_margin < -100.0:
+                anomaly_flag = f"ขาดทุนสุทธิเกิน -100% ของรายได้ ({net_margin:.1f}%)"
+            elif op_inc is not None and ni is not None and op_inc > 0 and ni > op_inc * 1.5:
+                anomaly_flag = "กำไรสุทธิสูงกว่า Operating Income เกิน 1.5 เท่า — อาจมีรายการพิเศษนอกการดำเนินงาน"
+
+            if rev is not None or op_inc is not None or ni is not None:
+                rows.append(
+                    {
+                        "date": q_label,
+                        "revenue": rev,
+                        "operating_income": op_inc,
+                        "net_income": ni,
+                        "op_margin_pct": op_margin,
+                        "net_margin_pct": net_margin,
+                        "anomaly_flag": anomaly_flag,
+                    }
+                )
             if shares_row is not None and col in shares_row.index:
                 sv = _clean_num(shares_row[col])
                 if sv and sv > 0:
                     share_vals.append(sv)
 
         if len(share_vals) >= 2 and share_vals[0] > 0:
-            # Annualize if fewer than 4 quarters available
             raw_chg = (share_vals[-1] - share_vals[0]) / share_vals[0]
             span_q = max(1, len(share_vals) - 1)
             annualized = ((1.0 + raw_chg) ** (4.0 / span_q) - 1.0) * 100.0
@@ -471,8 +590,21 @@ def _normalize_dividend_yield(info: dict[str, Any]) -> float | None:
     return round(raw, 4) if raw <= 0.30 else None
 
 
+def compute_eps_surprise(actual: float | None, estimate: float | None) -> tuple[float | None, float | None, bool | None]:
+    """Compute consistent EPS surprise: (actual - est) / |est| * 100, or per-share diff when est <= 0 or |est| < 0.05."""
+    if actual is None or estimate is None:
+        return None, None, None
+    diff = round(actual - estimate, 2)
+    beat = actual >= estimate
+    if estimate <= 0.0 or abs(estimate) < 0.05:
+        # Near-zero or negative estimates produce meaningless exploding percentages — report per-share diff instead
+        return None, diff, beat
+    pct = round(((actual - estimate) / abs(estimate)) * 100.0, 1)
+    return pct, diff, beat
+
+
 def _extract_eps_surprises(t: yf.Ticker) -> list[dict[str, Any]]:
-    """Extract last 4 quarters EPS Actual vs Estimate and Surprise %."""
+    """Extract last 4 quarters Adjusted/Consensus EPS Actual vs Estimate with consistent surprise formula."""
     items: list[dict[str, Any]] = []
     try:
         eh = t.earnings_history
@@ -482,14 +614,19 @@ def _extract_eps_surprises(t: yf.Ticker) -> list[dict[str, Any]]:
             q_str = idx.strftime("%Y-%m-%d") if hasattr(idx, "strftime") else str(idx)[:10]
             est = _clean_num(row.get("epsEstimate"))
             act = _clean_num(row.get("epsActual"))
-            surp = _clean_num(row.get("surprisePercent"))
-            if surp is not None and abs(surp) <= 5.0:
-                surp = round(surp * 100.0, 1)
-            elif surp is not None:
-                surp = round(surp, 1)
+            surp_pct, surp_diff, beat = compute_eps_surprise(act, est)
             if est is not None or act is not None:
-                beat = (act >= est) if (act is not None and est is not None) else None
-                items.append({"date": q_str, "estimate": est, "actual": act, "surprise_pct": surp, "beat": beat})
+                items.append(
+                    {
+                        "date": q_str,
+                        "estimate": round(est, 2) if est is not None else None,
+                        "actual": round(act, 2) if act is not None else None,
+                        "surprise_pct": surp_pct,
+                        "surprise_diff": surp_diff,
+                        "beat": beat,
+                        "basis": "adjusted_consensus",
+                    }
+                )
     except Exception:
         pass
     return items
@@ -542,7 +679,7 @@ def _fetch_fundamentals_for_ticker(
     st = store or get_store()
     if not force_refresh:
         cached = st.get_fundamentals(ticker)
-        if cached is not None and "quarterly_trend" in cached:
+        if cached is not None and "quarterly_trend" in cached and "financial_currency" in cached:
             return cached
 
     # Thread-safe circuit breaker: only skip crumb calls when Yahoo recently returned 429/401
@@ -601,15 +738,45 @@ def _fetch_fundamentals_for_ticker(
         raw_news = []
 
     headlines: list[str] = []
-    for n in raw_news[:5]:
+    for n in raw_news[:10]:
         if isinstance(n, dict):
             content = n.get("content") if isinstance(n.get("content"), dict) else n
             title = content.get("title") or n.get("title")
+            pub_date = content.get("pubDate") or n.get("providerPublishTime")
             if title:
-                headlines.append(str(title))
+                date_tag = f" [{str(pub_date)[:10]}]" if isinstance(pub_date, str) and len(pub_date) >= 10 else ""
+                headlines.append(f"{str(title).strip()}{date_tag}")
+
+    comp_name = info.get("longName") or info.get("shortName") or ticker
+    if len(headlines) < 5:
+        seen_lower = {h.lower()[:40] for h in headlines}
+        for rss_h in _fetch_google_news_rss(ticker, company_name=comp_name, limit=10):
+            if rss_h.lower()[:40] not in seen_lower:
+                headlines.append(rss_h)
+                seen_lower.add(rss_h.lower()[:40])
+            if len(headlines) >= 10:
+                break
+
+    cur_code, cur_sym = detect_currency(ticker, info.get("currency"))
+    fin_cur_code = str(info.get("financialCurrency") or cur_code).upper().strip()
+    fin_cur_sym = detect_currency(ticker, fin_cur_code)[1]
+    fin_fx_mult = 1.0
+    fin_converted_label: str | None = None
+    data_flags: list[str] = []
+
+    # Convert financial statement currency (e.g., TSM reports in TWD while ADR trades in USD)
+    if fin_cur_code != cur_code:
+        r_fin = get_fx_rate_to_usd(fin_cur_code, store=st)
+        r_trd = get_fx_rate_to_usd(cur_code, store=st)
+        if r_fin and r_trd and r_fin > 0 and r_trd > 0:
+            fin_fx_mult = r_trd / r_fin
+            fin_converted_label = f"{fin_cur_code}->{cur_code}"
+            fin_cur_sym = cur_sym
+        else:
+            data_flags.append(f"งบการเงินรายงานเป็นสกุล {fin_cur_code} (ไม่ตรงกับสกุลราคาหุ้น {cur_code})")
 
     next_earnings_date, days_to_earnings = _extract_next_earnings_date(t, info)
-    quarterly_trend, share_dilution_pct = _extract_quarterly_trend_and_dilution(t)
+    quarterly_trend, share_dilution_pct = _extract_quarterly_trend_and_dilution(t, fx_multiplier=fin_fx_mult)
     eps_surprises = _extract_eps_surprises(t)
 
     has_real_info = info_has_data or bool(quarterly_trend)
@@ -619,16 +786,32 @@ def _fetch_fundamentals_for_ticker(
         if stale is not None:
             return stale
 
-    cur_code, cur_sym = detect_currency(ticker, info.get("currency"))
-    fcf_val = _clean_num(info.get("freeCashflow"))
+    fcf_raw = _clean_num(info.get("freeCashflow"))
+    tot_rev_raw = _clean_num(info.get("totalRevenue"))
+    fcf_val = (fcf_raw * fin_fx_mult) if fcf_raw is not None else None
+    tot_rev_val = (tot_rev_raw * fin_fx_mult) if tot_rev_raw is not None else None
     mcap_val = _clean_num(info.get("marketCap"))
     fcf_yield_pct = round((fcf_val / mcap_val) * 100.0, 2) if (fcf_val is not None and mcap_val and mcap_val > 0) else None
+    fcf_margin = round(fcf_val / tot_rev_val, 4) if (fcf_val is not None and tot_rev_val and tot_rev_val > 0) else None
     div_yield = _normalize_dividend_yield(info)
+    sector = info.get("sector") or "Unknown"
+    industry = info.get("industry") or ""
+    is_cyclical = detect_is_cyclical(ticker, sector=sector, industry=industry)
+
+    for q in quarterly_trend:
+        if q.get("anomaly_flag"):
+            data_flags.append(f"งวด {q['date']}: {q['anomaly_flag']}")
+
     bundle = {
-        "company_name": info.get("longName") or info.get("shortName") or ticker,
-        "sector": info.get("sector") or "Unknown",
+        "company_name": comp_name,
+        "sector": sector,
+        "industry": industry,
+        "is_cyclical": is_cyclical,
         "currency": cur_code,
         "currency_symbol": cur_sym,
+        "financial_currency": fin_cur_code,
+        "financial_currency_symbol": fin_cur_sym,
+        "financial_currency_converted": fin_converted_label,
         "market_cap": mcap_val,
         "trailing_pe": _clean_num(info.get("trailingPE")),
         "forward_pe": _clean_num(info.get("forwardPE")),
@@ -641,6 +824,7 @@ def _fetch_fundamentals_for_ticker(
         "gross_margin": _clean_num(info.get("grossMargins")),
         "op_margin": _clean_num(info.get("operatingMargins")),
         "profit_margin": _clean_num(info.get("profitMargins")),
+        "fcf_margin": fcf_margin,
         "rev_growth": _clean_num(info.get("revenueGrowth")),
         "earn_growth": _clean_num(info.get("earningsGrowth")),
         "debt_to_eq": _clean_num(info.get("debtToEquity")),
@@ -658,6 +842,7 @@ def _fetch_fundamentals_for_ticker(
         "days_to_earnings": days_to_earnings,
         "quarterly_trend": quarterly_trend,
         "eps_surprises": eps_surprises,
+        "data_quality_flags": data_flags,
     }
     if has_real_info:
         st.set_fundamentals(ticker, bundle)
@@ -1145,8 +1330,8 @@ def get_dca_allocation_profile(
         p_t1 += knife_shift * 0.55
         p_t2 += knife_shift * 0.45
 
-    # Earnings Guard: within 7 days of earnings, shift half of Buy-Now to Limit Tiers 1-2
-    if days_to_earnings is not None and 0 <= days_to_earnings <= 7:
+    # Earnings Guard: within 14 days of earnings, shift half of Buy-Now to Limit Tiers 1-2
+    if days_to_earnings is not None and 0 <= days_to_earnings <= 14:
         guard_shift = p_now * 0.5
         p_now -= guard_shift
         p_t1 += guard_shift * 0.6
@@ -1156,6 +1341,75 @@ def get_dca_allocation_profile(
     if total > 0:
         p_now, p_t1, p_t2, p_t3 = p_now / total, p_t1 / total, p_t2 / total, p_t3 / total
     return mult, (round(p_now, 4), round(p_t1, 4), round(p_t2, 4), round(p_t3, 4))
+
+
+def build_tier_reference_label(
+    tier_price: float,
+    refs: list[tuple[str, float | None]],
+    cur_sym: str,
+    close: float,
+    atr: float,
+    max_pct_diff: float = 5.0,
+) -> str:
+    """Return technical reference label citing ONLY levels actually within ±max_pct_diff% of tier_price."""
+    if tier_price <= 0:
+        return "ATR-scaled support"
+    matched: list[tuple[float, str]] = []
+    for name, val in refs:
+        if val is None or math.isnan(val) or val <= 0:
+            continue
+        diff_pct = abs(val - tier_price) / tier_price * 100.0
+        if diff_pct <= max_pct_diff:
+            matched.append((diff_pct, f"{name} ({cur_sym}{val:.2f})"))
+    if matched:
+        matched.sort(key=lambda x: x[0])
+        return " / ".join(lbl for _, lbl in matched[:2])
+    if atr > 0 and close > tier_price:
+        mult_atr = (close - tier_price) / atr
+        return f"ATR-scaled support (-{mult_atr:.1f}×ATR จากราคาปัจจุบัน)"
+    return "ATR-scaled support"
+
+
+def apply_cross_sectional_percentile_scores(
+    results: list[dict[str, Any]],
+    macro: dict[str, Any] | None = None,
+) -> None:
+    """Prevent 99/100 score saturation by blending raw score with within-scan percentile rank."""
+    if len(results) < 3:
+        for r in results:
+            r.setdefault("percentile_rank", 50.0)
+        return
+
+    raw_vals = [float(r.get("raw_dip_score", r.get("dip_score", 50))) for r in results]
+    n = len(raw_vals)
+    macro_regime = (macro or {}).get("regime") if isinstance(macro, dict) else None
+
+    for r, raw_v in zip(results, raw_vals):
+        less = sum(1 for x in raw_vals if x < raw_v)
+        equal = sum(1 for x in raw_vals if x == raw_v)
+        pct_rank = ((less + 0.5 * max(0, equal - 1)) / max(1, n - 1)) * 100.0
+        r["percentile_rank"] = round(pct_rank, 1)
+
+        # Blend 55% absolute raw score (clamped 15..94) + 45% percentile score (mapped 22..90)
+        abs_clamped = max(15.0, min(94.0, raw_v))
+        pct_mapped = 22.0 + (pct_rank / 100.0) * 68.0
+        blended = int(round(0.55 * abs_clamped + 0.45 * pct_mapped))
+        blended = max(12, min(94, blended))
+        if r.get("quality_gate") == "VALUE_TRAP":
+            blended = min(blended, 55)
+        r["dip_score"] = blended
+
+        # Keep DCA multiplier & split aligned with calibrated score
+        mult_num, splits = get_dca_allocation_profile(
+            dip_score=blended,
+            macro_regime=macro_regime,
+            days_to_earnings=r.get("days_to_earnings"),
+            quality_gate=r.get("quality_gate"),
+            trim_signal=bool(r.get("trim_signal")),
+            stabilization_status=r.get("stabilization_status"),
+        )
+        r["dca_mult_num"] = mult_num
+        r["alloc_splits"] = {"now": splits[0], "t1": splits[1], "t2": splits[2], "t3": splits[3]}
 
 
 def compute_dip_metrics(
@@ -1251,6 +1505,13 @@ def compute_dip_metrics(
     roe = fundamentals.get("roe")
     fcf = fundamentals.get("fcf")
     sector = fundamentals.get("sector") or "Unknown"
+    industry = fundamentals.get("industry") or ""
+    is_cyclical = bool(
+        fundamentals.get("is_cyclical")
+        if "is_cyclical" in fundamentals
+        else detect_is_cyclical(ticker, sector=sector, industry=industry)
+    )
+    data_flags = list(fundamentals.get("data_quality_flags") or [])
 
     # Axis 1: Business Quality Score & Value Trap Gate
     q_info = compute_quality_score(fundamentals)
@@ -1265,30 +1526,48 @@ def compute_dip_metrics(
 
     if peg_ratio is not None:
         if 0 < peg_ratio <= 1.0:
-            score += 12
+            score += 10
         elif 1.0 < peg_ratio <= 1.6:
-            score += 6
+            score += 5
         elif peg_ratio > 2.8:
+            score -= 14
+        elif peg_ratio > 2.0:
             score -= 8
 
-    # Sector-relative Forward P/E instead of rigid global P/E cutoffs
+    # Sector-relative Forward P/E + strict penalty for Forward P/E > 40
     sector_pe_bench = SECTOR_FORWARD_PE_BENCHMARKS.get(sector, DEFAULT_SECTOR_FORWARD_PE)
     pe_vs_sector: float | None = None
     if forward_pe is not None and forward_pe > 0:
         pe_vs_sector = round(forward_pe / sector_pe_bench, 2)
         if pe_vs_sector <= 0.75:
-            score += 10
+            score += 8
         elif pe_vs_sector <= 1.0:
-            score += 5
+            score += 4
         elif pe_vs_sector > 1.65:
             score -= 8
+        if forward_pe > 40.0:
+            score -= 8
+
+    # Cyclical peak margin trap penalty & GAAP net-margin distortion penalty
+    op_margin = fundamentals.get("op_margin")
+    if is_cyclical and op_margin is not None and op_margin >= 0.28 and forward_pe is not None and 0 < forward_pe <= 15.0:
+        score -= 12
+        data_flags.append(
+            f"หุ้นวัฏจักร ({ticker}): Forward P/E ต่ำ ({forward_pe:.1f}x) ร่วมกับ Operating Margin สูง ({op_margin*100:.1f}%) — ระวังยอดวัฏจักร (Cyclical Peak)"
+        )
+    has_net_margin_anomaly = any(
+        (q.get("net_margin_pct") is not None and (q["net_margin_pct"] > 80.0 or q["net_margin_pct"] < -100.0))
+        for q in (fundamentals.get("quarterly_trend") or [])
+    )
+    if has_net_margin_anomaly:
+        score -= 6
 
     # Rule of 40 bonus (Revenue Growth % + Operating Margin %)
     if rule_of_40 is not None:
         if rule_of_40 >= 60:
-            score += 8
+            score += 6
         elif rule_of_40 >= 40:
-            score += 5
+            score += 4
         elif rule_of_40 < 10:
             score -= 6
 
@@ -1300,16 +1579,16 @@ def compute_dip_metrics(
             fcf_yield_pct = round((float(fcf) / mcap) * 100.0, 2)
     if fcf_yield_pct is not None:
         if fcf_yield_pct >= 5.0:
-            score += 8
+            score += 7
         elif fcf_yield_pct >= 2.5:
-            score += 4
+            score += 3
         elif fcf_yield_pct < 0.0:
             score -= 6
 
     ev_to_ebitda = fundamentals.get("ev_to_ebitda")
     if ev_to_ebitda is not None and ev_to_ebitda > 0:
         if ev_to_ebitda <= 12.0:
-            score += 6
+            score += 5
         elif ev_to_ebitda > 35.0:
             score -= 5
 
@@ -1325,17 +1604,24 @@ def compute_dip_metrics(
     elif stab_status == "STABILIZING_BASE":
         score += 4
 
+    # Wall Street consensus is lagging — give modest weight only, never primary buy reason
     if wall_st_upside is not None:
         if wall_st_upside >= 35:
-            score += 10
-        elif wall_st_upside >= 15:
             score += 5
+        elif wall_st_upside >= 15:
+            score += 2
         elif wall_st_upside < 0:
-            score -= 10
+            score -= 8
 
-    # Blend Quality Score into overall Dip Score (rewards quality compounders, penalizes weak fundamentals)
+    # Blend Quality Score into overall Dip Score
     if q_info["has_fundamentals"]:
-        score += (quality_score - 50.0) * 0.25
+        score += (quality_score - 50.0) * 0.20
+
+    # Near-earnings penalty (within 14 days -> reduce immediate buy urgency)
+    days_to_earnings = fundamentals.get("days_to_earnings")
+    earnings_guard_active = bool(days_to_earnings is not None and 0 <= days_to_earnings <= 14)
+    if earnings_guard_active:
+        score -= 8
 
     # Blend AI Hedge Fund committee conviction [-1, +1] up to ±6 points when available
     if signals:
@@ -1344,12 +1630,11 @@ def compute_dip_metrics(
             avg_conv = sum(vals) / len(vals)
             score += max(-6.0, min(6.0, avg_conv * 6.0))
 
-    dip_score = max(10, min(99, int(round(score))))
+    raw_dip_score = round(score, 2)
+    dip_score = max(10, min(94, int(round(score))))
     if quality_gate == "VALUE_TRAP":
         dip_score = min(dip_score, 55)
 
-    days_to_earnings = fundamentals.get("days_to_earnings")
-    earnings_guard_active = bool(days_to_earnings is not None and 0 <= days_to_earnings <= 7)
     macro_regime = (macro or {}).get("regime") if isinstance(macro, dict) else None
 
     dca_mult_num, alloc_splits = get_dca_allocation_profile(
@@ -1434,13 +1719,42 @@ def compute_dip_metrics(
 
     cur_code = fundamentals.get("currency") or "USD"
     cur_sym = fundamentals.get("currency_symbol") or "$"
+    all_tech_refs: list[tuple[str, float | None]] = [
+        ("Volume Node", vp_node_1),
+        ("BB Lower", bb_lower if not math.isnan(bb_lower) else None),
+        ("EMA 50", ema50),
+        ("EMA 100", ema100),
+        ("EMA 200", ema200),
+        ("Fib 38.2%", fib_382),
+        ("Fib 50%", fib_500),
+        ("Fib 61.8%", fib_618),
+        ("Low 60 วัน", low_60d),
+        ("Low 1 ปี", low_52w),
+    ]
+    tier1_ref = build_tier_reference_label(tier1_price, all_tech_refs, cur_sym, close, atr, max_pct_diff=5.0)
+    tier2_ref = build_tier_reference_label(tier2_price, all_tech_refs, cur_sym, close, atr, max_pct_diff=5.0)
+    tier3_ref = build_tier_reference_label(tier3_price, all_tech_refs, cur_sym, close, atr, max_pct_diff=5.0)
+    as_of_str = df.index[-1].strftime("%Y-%m-%d") if hasattr(df.index[-1], "strftime") else str(df.index[-1])[:10]
 
     return {
         "ticker": ticker,
+        "as_of": as_of_str,
         "company_name": fundamentals.get("company_name") or ticker,
-        "sector": fundamentals.get("sector") or "Unknown",
+        "sector": sector,
+        "industry": industry,
+        "is_cyclical": is_cyclical,
         "currency": cur_code,
         "currency_symbol": cur_sym,
+        "financial_currency": fundamentals.get("financial_currency") or cur_code,
+        "financial_currency_symbol": fundamentals.get("financial_currency_symbol") or cur_sym,
+        "financial_currency_converted": fundamentals.get("financial_currency_converted"),
+        "fcf_margin": fundamentals.get("fcf_margin"),
+        "data_quality_flags": data_flags,
+        "raw_dip_score": raw_dip_score,
+        "percentile_rank": 50.0,
+        "tier1_ref": tier1_ref,
+        "tier2_ref": tier2_ref,
+        "tier3_ref": tier3_ref,
         "close": close,
         "high_52w": high_52w,
         "low_52w": low_52w,
@@ -1717,7 +2031,7 @@ def fetch_all_tickers_batch(
     for tkr in tickers:
         if not force_refresh:
             cached = st.get_price_analysis(tkr)
-            if cached is not None and "quality_score" in cached and "atr_pct" in cached and "stabilization_status" in cached:
+            if cached is not None and "quality_score" in cached and "atr_pct" in cached and "stabilization_status" in cached and "tier1_ref" in cached:
                 if "currency_symbol" not in cached:
                     cur_code, cur_sym = detect_currency(tkr, cached.get("currency"))
                     cached["currency"] = cur_code
@@ -1755,4 +2069,6 @@ def fetch_all_tickers_batch(
                 st.set_price_analysis(tkr, res)
                 results_map[tkr] = res
 
-    return [results_map[t] for t in tickers if t in results_map]
+    ordered = [results_map[t] for t in tickers if t in results_map]
+    apply_cross_sectional_percentile_scores(ordered, macro=macro)
+    return ordered
